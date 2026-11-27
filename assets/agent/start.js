@@ -2,7 +2,7 @@
 // The parts run inside one closure, in the order AGENT_PARTS in src/agent/index.ts lists them,
 // and share its names; this one provides:
 //   start-up: the stale tip timestamp, the 300 ms MusicKit watch (buttons, restriction off, hooks)
-//   and the status subscription
+//   and the status subscription (seamReset() when the service is lost)
 
 // The page stores when it first showed its "Transfer music" tip (localStorage
 // transfer-music-bubble-tip-first-view-<user>, milliseconds). Once that is more than 7 days old the
@@ -32,11 +32,19 @@ setInterval(() => {                                    // MusicKit configures it
   } catch { /* not configured yet */ }
 }, 300);
 
+// A status marked gone (main found nothing listening) after a ready one means the service really
+// was lost: a restarted one knows nothing of the old queue. Other statuses that are not "ready" (a
+// /status held too long or answered with an error) leave the engine and its queue as they were.
+let wasReady = false;
 bridge.onStatus((s) => {
   status = s;
   if (s && quality.want && s.quality === quality.want) quality.want = null;
   qualityRender();
-  if (!s || s.engine !== 'ready') return;
+  if (!s || s.engine !== 'ready') {
+    if (wasReady && s && s.gone === true) { wasReady = false; lost++; seamReset('service lost'); }
+    return;
+  }
+  wasReady = true;
   for (const w of [...waiters]) {
     if (w.pred(s)) { waiters.delete(w); w.resolve(s); }
   }

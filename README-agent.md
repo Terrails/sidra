@@ -24,7 +24,8 @@ music.apple.com, exactly as in upstream Sidra. Everything else in this repositor
   gapless between songs of the same audio format (always so with AAC in the cases tried); between
   lossless songs of different formats the engine opens a new audio stream, which leaves about
   0.2-0.9 s of silence (what the songs themselves have included) instead of the 1-3 s of a new `/play`.
-  Between 25 and 16 s before the end (plus the crossfade seconds) the next song
+  Between 25 and 16 s before the end (plus the crossfade seconds; down to 4 s with a service whose
+  status has `duringEnqueue`) the next song
   is added to the engine's own queue ("Play Next", `POST /enqueue`), the engine goes on into it
   by itself, and MusicKit's next item takes over the track that is already playing instead of
   loading it again (see [How it works](#how-it-works)). A queue change, shuffle or repeat
@@ -155,7 +156,12 @@ the page is music.apple.com's), and catalogue songs do not play.
 
 Sidra starts the service once and does not start it again while that process runs. Its own
 output (for example "run setup-prefix.sh first") goes to `amd-start.log` in Sidra's log directory;
-the service itself logs to `amd.log` in the agent's `AM_LOG_DIR`. If it exits with an error
+the service itself logs to `amd.log` in the agent's `AM_LOG_DIR`. Sidra's own log (`[agent]`
+lines) has every engine command with its HTTP status and time (`POST /pause -> HTTP 200 (12 ms)`;
+album, `nextAlbum` and storefront left out, `/volume` only at debug level), each change of the
+engine's state (`state: engine ready, playing <song> (item <id>) at <s> s`, or `engine starting`,
+`missing`, `failed`; a change of the position alone is not logged), and the system's suspend and
+resume with the last engine state before them (logged only; the engine is not told). If it exits with an error
 before it answers, the badge says "Engine failed to start" (the tooltip gives the exit code), the
 log names `amd-start.log`, and Sidra tries again every 25 s. A service that keeps rejecting
 Sidra's API token (usually `AM_PREFIX` differs from the running service's) is logged once.
@@ -177,7 +183,7 @@ Sidra's own settings (environment variables of the Sidra process):
 | `AM_WEBUI_PROFILE` | `${XDG_CONFIG_HOME:-~/.config}/sidra-wine-engine` | Electron profile (`run-with-agent.sh` only) |
 | `AM_WEBUI_DESKTOP_ID` | `sidra-wine-engine` (set by `run-with-agent.sh`; without the script Sidra's own ID) | desktop entry name, Wayland app_id, MPRIS and notification identity |
 | `AM_WEBUI_KEEP_SERVICE` | unset | any value (= `--keep-service`): on quit only stop playback, keep the service running |
-| `AM_WEBUI_SEAMLESS` | on | `0`: no seamless transitions, every queue item is loaded on its own and the engine paused at its end (above). On, while the engine's crossfade is on: also turns the engine's own autoplay off, once per connection (MusicKit's autoplay fills the queue; an engine that crossfades would fade into its own pick before Sidra can pause it). If Sidra turned it off, it turns it back on at quit (after `/stop`, before `/quit`; also with `AM_WEBUI_KEEP_SERVICE`; best effort within the 3 s quit budget); autoplay that was off already is left off. Sidra notes in its config that it turned it off, so after a crash or a failed restore the next start turns it back on (or, if that start keeps it off, restores it at its quit). The note is kept until a status shows autoplay on: an engine that has played nothing yet answers `/autoplay` with 202 `pending` and takes the setting once something plays. A failed `/crossfade` or `/autoplay` is retried 5 s apart, three attempts per connection. A slow `/status` (a long `/enqueue` holds the engine) keeps the connection for up to 60 s |
+| `AM_WEBUI_SEAMLESS` | on | `0`: no seamless transitions, every queue item is loaded on its own and the engine paused at its end (above). On, while the engine's crossfade is on: also turns the engine's own autoplay off, once per connection (MusicKit's autoplay fills the queue; an engine that crossfades would fade into its own pick before Sidra can pause it). If Sidra turned it off, it turns it back on at quit (after `/stop`, before `/quit`; also with `AM_WEBUI_KEEP_SERVICE`; best effort within the 3 s quit budget, two thirds of it for `/stop` and `/autoplay`); autoplay that was off already is left off. Sidra notes in its config that it turned it off, so after a crash or a failed restore the next start turns it back on (or, if that start keeps it off, restores it at its quit). The note is kept until a status shows autoplay on: an engine that has played nothing yet answers `/autoplay` with 202 `pending` and takes the setting once something plays. A failed `/crossfade` or `/autoplay` is retried 5 s apart, three attempts per connection. A slow `/status` (a long `/enqueue` holds the engine) keeps the connection for up to 60 s. After a lost connection (nothing listens on the port) the songs queued in the engine are forgotten, not dequeued: their queue item IDs belonged to the old process |
 | `AM_WEBUI_CROSSFADE` | unset (the engine's setting) | `0`: crossfade off; `1` to `12`: crossfade on, that many seconds. Set in the engine (`POST /crossfade`, which keeps it) once its playback settings exist, at start-up and whenever the service comes back; anything else is logged and ignored. Only between songs that go on seamlessly, and only with the quality set to AAC (above) |
 | `AM_WEBUI_LIBRARY_SHUFFLE` | on | `0`: no Shuffle button on Library > Songs |
 | `AM_WEBUI_MIXED_QUEUE` | off | any value: play lists that mix songs and music videos (above) |
@@ -231,7 +237,8 @@ a queue API. While a catalogue song plays, MusicKit's next item (`mk.queue.nextP
 repeat-all, shuffle order and MusicKit's autoplay items count; not with repeat-one or when
 MusicKit stops after the item) is added to the engine's queue once, 25 s before the end plus the
 crossfade seconds (earlier with AAC and crossfade, see below; `POST /enqueue`, song and album as for `/play`); not later than 16 s before
-it, or a slow `/enqueue` could outlast the track. Once the engine's
+it, or a slow `/enqueue` could outlast the track. With a service whose status has `duringEnqueue`
+the limit is 4 s: that service answers the pause at the end while an `/enqueue` runs. Once the engine's
 status shows it first in `upNext`, the track is not paused at the end: the engine goes on by
 itself, and when its status shows the new song (`songId`, `queueItemId`), the item ends. That is
 at the nominal end (an engine that crossfades switches up to the crossfade seconds earlier, which
@@ -249,14 +256,27 @@ Without a confirmed next item (the last one, a music video next, an older servic
 `/enqueue`), the old pause at the end applies; with one, the pause stays as a fallback 4 s past
 the end, and twelve statuses (instead of three) without the track count as its end. `/enqueue`
 takes about 0.7-2.6 s (about 11-13 s for a song the album page does not have, about 20 s at worst)
-and holds up the other commands (an older service also its status); statuses are not acted on while a command runs, and it is sent
-well before the end. A failed `/enqueue` is not retried for that track.
+and holds up the other commands (an older service also its status). With a service whose status has
+`duringEnqueue`, `/pause`, `/resume` and `/volume` skip Sidra's own command queue while only an
+`/enqueue` is in flight (commands sent after them still wait for them), so the engine answers them
+during the `/enqueue`, and statuses are acted on during it. Otherwise statuses are not acted on while
+a command runs. The `/enqueue` is sent well before the end. A failed `/enqueue` is not retried for that track.
 
 With AAC and crossfade on, the next song is added once the track has played for 3 s, at least
 3 s after the last command, and the one after it once `upNext` lists the
-first. A pause or skip can wait behind such an `/enqueue`. When the first leaves the engine's queue,
+first. A skip can wait behind such an `/enqueue` (with an older service a pause too). When the first leaves the engine's queue,
 so does the second. Without "Add to Queue" in the app (500 `80004001`), only one song is queued from
 then on, near the end as above.
+
+When the service is restarted (Sidra's main process finds nothing listening on the port and marks
+the status `gone`), the hook forgets what it had queued in the engine instead of sending
+`/dequeue`: the queue item IDs belonged to the old process. A status that is only late or answered
+with an error (a `/status` held too long) leaves the queue alone. A song whose `/play` meets the
+service while it is (re)starting (connection refused while Sidra can start it, or 503
+`player not ready`, or 503 `the service is quitting` from the old one; the main process marks the
+answer `retry`), or whose track was lost to a restart
+before it showed, is sent once more as a fresh `/play` once the engine is ready, within 90 s of
+that; not if another song was picked meanwhile.
 
 ## Testing with the mock
 

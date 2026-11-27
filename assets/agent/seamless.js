@@ -2,7 +2,8 @@
 // The parts run inside one closure, in the order AGENT_PARTS in src/agent/index.ts lists them,
 // and share its names; this one provides:
 //   seam, seamNext(), seamAfter(), seamStatus(), seamCheck(), seamHanded(), seamPassed(),
-//   seamReady(), seamDrop(), seamSource(), seamAdopt(), seamSkip(), seamWith(), seamWithDone(), seamAhead()
+//   seamReady(), seamDrop(), seamSource(), seamAdopt(), seamSkip(), seamWith(), seamWithDone(), seamAhead(),
+//   seamReset()
 
 // ---- seamless transitions -----------------------------------------------------
 // Each queue item is its own /play, and AgentMedia pauses the engine just before the end, so
@@ -32,10 +33,12 @@
 // item (seamWith(): next=&nextAlbum=): the engine queues it before the played song goes on (a
 // pause, Play Next, a play), so its end is crossfaded too.
 const SEAM_LEAD_MS = 25000;
-// closer to the end than this (plus crossfade), no enqueue: while /enqueue runs the service
+// closer to the end than this (plus crossfade), no enqueue: while /enqueue runs an older service
 // answers only /status and /quit, and it can take up to about 20 s, so the pause at the end would come
-// too late
+// too late. A service with status.duringEnqueue answers /pause meanwhile (link.js sends it at
+// once), so the window only has to fit a typical enqueue, the item showing in upNext and the end timer
 const SEAM_MIN_MS = 16000;
+const SEAM_MIN_FAST_MS = 4000;
 const SEAM_GRACE_MS = 4000;    // an engine that has not gone on this long after the end is paused (the old way)
 // chosen, not measured: after a command, and after the item started, before an item is added with
 // seamAhead() (also inside the fade-out of the previous item: measured fine, 2026-11-26); and how
@@ -54,12 +57,21 @@ const seam = {
   noEnd: false,    // "Add to Queue" is not available (500 80004001)
   adoptedAt: -Infinity,
   off: false,      // the service answered /enqueue with 404 (no queue API)
+  epoch: 0,        // counts seamReset(): answers to commands sent before it are ignored
 };
 
 const seamOn = (s) => !!cfg.seamless && !seam.off && !!s && Array.isArray(s.upNext);
 const seamFade = (s) => (s && s.crossfade && s.crossfade.on && s.crossfade.seconds > 0 ? s.crossfade.seconds * 1000 : 0);
 // two items ahead: the engine's AAC player decides about a crossfade when it starts an item
 const seamAhead = (s) => !!s && s.quality === 'aac' && seamFade(s) > 0 && !seam.noEnd;
+const seamMin = (s) => (s && typeof s.duringEnqueue === 'boolean' ? SEAM_MIN_FAST_MS : SEAM_MIN_MS);
+
+// the service was lost (start.js): its queue item IDs belong to the old process, so nothing is
+// dequeued from the new one, and what was learnt about the old one is forgotten too
+function seamReset(why) {
+  log('seamless: reset,', why);
+  Object.assign(seam, { q: [], handoff: null, skip: null, stale: [], tried: -1, bad: null, noEnd: false, off: false, epoch: seam.epoch + 1 });
+}
 
 // the job of MusicKit's next item, if it plays right after the current one (job), else null
 function seamNext(job) {
@@ -138,9 +150,11 @@ function seamDrop(why, from = 0) {
 // end: with at=end (after the items already added), else Play Next
 async function seamEnqueue(gen, n, end) {
   const e = { song: n.song, itemId: n.itemId, qid: undefined };
+  const epoch = seam.epoch;
   seam.q.push(e);
   log('seamless: enqueue', n, end ? 'end' : 'next');
   const r = await send('enqueue', { song: n.song, album: n.album, storefront: n.cc, ...(end && { at: 'end' }) });
+  if (epoch !== seam.epoch) return;
   if (!r.ok) {
     log('seamless: enqueue failed', r.error || r);
     const i = seam.q.indexOf(e);
@@ -205,7 +219,7 @@ function seamCheck(s, m, job) {
   if (!seamOn(s) || m._paused || seam.tried === m._gen || !Number.isFinite(m._dur)) return;
   const fade = seamFade(s);
   const left = (m._dur - m._pos) * 1000;
-  if (left < fade + SEAM_MIN_MS) return;
+  if (left < fade + seamMin(s)) return;
   if (!seamAhead(s)) {
     if (!q.length && left <= fade + SEAM_LEAD_MS && (n = seamNext(job))) seamEnqueue(m._gen, n);
     return;
@@ -213,7 +227,7 @@ function seamCheck(s, m, job) {
   // not while items are being taken out (the order), nor right after a command or the start
   if (seam.stale.length || now() - lastCmdAt < SEAM_SETTLE_MS || m._pos * 1000 < SEAM_SETTLE_MS) return;
   // an unknown duration of the next item: one only
-  const x = !q.length ? seamNext(job) : q[0].ok && n.durMs >= fade + SEAM_MIN_MS ? seamAfter(job, n) : null;
+  const x = !q.length ? seamNext(job) : q[0].ok && n.durMs >= fade + seamMin(s) ? seamAfter(job, n) : null;
   if (x && x.song !== seam.bad) seamEnqueue(m._gen, x, q.length > 0);
 }
 
@@ -231,7 +245,7 @@ function seamSource(job) {
   const e = seam.q[0];
   if (!seam.handoff && job && e && e.ok && String(job.song) === e.song && seamFirst(e)) {
     seam.q.shift();
-    seam.skip = { song: e.song, qid: e.qid };
+    seam.skip = { song: e.song, qid: e.qid, epoch: seam.epoch };
     log('seamless: skip into', e.song, e.qid);
     return;
   }
@@ -265,10 +279,10 @@ function seamSkip(job) {
 function seamWith(job) {
   const s = status;
   if (!seamOn(s) || !seamAhead(s) || seam.q.length) return null;
-  if (job.durMs && job.durMs < seamFade(s) + SEAM_MIN_MS) return null;
+  if (job.durMs && job.durMs < seamFade(s) + seamMin(s)) return null;
   const n = seamNext(job);
   if (!n || n.song === seam.bad) return null;
-  const e = { song: n.song, itemId: n.itemId, qid: undefined, album: n.album };
+  const e = { song: n.song, itemId: n.itemId, qid: undefined, album: n.album, epoch: seam.epoch };
   seam.q.push(e);
   log('seamless: play with next', n);
   return e;
@@ -277,6 +291,7 @@ function seamWith(job) {
 // the answer r of that /play or /next: the entry gets its queue item, or goes (not queued, or a service
 // without next=: queued later in the track as before)
 function seamWithDone(e, r) {
+  if (e.epoch !== seam.epoch) return;
   const queued = !!(r && r.ok && typeof r.nextQueueItemId === 'string');
   if (queued && e.dropped) { seam.stale.push({ qid: r.nextQueueItemId, song: e.song, at: now() }); return; }
   if (queued) { e.qid = r.nextQueueItemId; return; }

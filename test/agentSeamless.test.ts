@@ -970,3 +970,213 @@ describe("two items ahead (AAC with crossfade)", () => {
     expect(names()).toEqual(["play", "enqueue"]);
   });
 });
+
+// After a lost service (a status that is not "ready"), the queue item IDs belong to the old process.
+describe("a lost service", () => {
+  it("forgets queued items when the service is lost and dequeues none of them", async () => {
+    load();
+    await start(A);
+    await push(status(A, 181));
+    await push(status(A, 182, { upNext: upNext(B) }));
+    expect(page.seam.q).toHaveLength(1);
+    await push({ engine: "starting", gone: true });
+    expect(page.seam.q).toEqual([]);
+    for (let i = 0; i < 4; i++) await push(status(null, 0, { upNext: upNext(C, "9102") }));
+    expect(ended).toBe(1);
+    await push(status(null, 0, { upNext: upNext(C, "9102") }));
+    expect(names()).not.toContain("dequeue");
+    expect(page.seam.stale).toEqual([]);
+  });
+
+  it("ignores the answer of an /enqueue sent to the lost service", async () => {
+    load();
+    let answer: (r: Reply) => void = () => {};
+    replies.enqueue = () => new Promise<Reply>((r) => { answer = r; }) as unknown as Reply;
+    await start(A);
+    await push(status(A, 181));
+    expect(names()).toEqual(["play", "enqueue"]);
+    await push({ engine: "starting", gone: true });
+    answer({ ok: true, hresult: "00000000", queueItemId: "9102" });
+    await vi.advanceTimersByTimeAsync(10);
+    for (let i = 0; i < 5; i++) await push(status(null, 0, { upNext: upNext(C, "9102") }));
+    expect(names()).not.toContain("dequeue");
+    expect(page.seam.q).toEqual([]);
+    expect(page.seam.stale).toEqual([]);
+  });
+
+  it("keeps the queue over a status that is not ready without gone (a held or failed /status)", async () => {
+    load();
+    await start(A);
+    await push(status(A, 181));
+    await push(status(A, 182, { upNext: upNext(B) }));
+    expect(page.seam.q).toHaveLength(1);
+    await push({ engine: "starting" });
+    expect(page.seam.q).toHaveLength(1);
+    await push(status(A, 183, { upNext: upNext(B) }));
+    expect(page.seam.q).toHaveLength(1);
+  });
+
+  it("forgets a missing Add to Queue and a failed song too", async () => {
+    load();
+    page.seam.noEnd = true;
+    page.seam.bad = "102";
+    await start(A);
+    await push({ engine: "failed", gone: true, error: "x" });
+    expect(page.seam.noEnd).toBe(false);
+    expect(page.seam.bad).toBeNull();
+  });
+});
+
+// A service with status.duringEnqueue answers /pause, /resume and /volume during an /enqueue:
+// link.js sends them at once, and the enqueue window reaches closer to the end.
+describe("commands during an /enqueue", () => {
+  const fast = { duringEnqueue: false };
+  let answer: (r: Reply) => void;
+  const slowEnqueue = (): void => {
+    answer = () => {};
+    replies.enqueue = (arg) => new Promise<Reply>((r) => {
+      answer = (x) => r({ ok: true, hresult: "00000000", queueItemId: `9${String(arg.song)}`, ...x });
+    }) as unknown as Reply;
+  };
+
+  it("enqueues as late as 10 s before the end, but not at 3 s", async () => {
+    load();
+    await start(A);
+    await push(status(A, 190, fast));                 // 10 s left
+    expect(names()).toEqual(["play", "enqueue"]);
+    load();
+    cmds = [];
+    await start(A);
+    await push(status(A, 197, fast));                 // 3 s left
+    expect(names()).toEqual(["play"]);
+  });
+
+  it("keeps the old minimum without the field", async () => {
+    load();
+    await start(A);
+    await push(status(A, 190));
+    expect(names()).toEqual(["play"]);
+  });
+
+  it("queues C during a short B with the field", async () => {
+    load();
+    const xf = { quality: "aac", crossfade: { on: true, seconds: 8 }, ...fast };
+    const up = (...items: Item[]) => items.map((i) => ({ songId: i.id, queueItemId: `9${i.id}`, section: "next-added" }));
+    mk.queue.items = [A, song("102", 15_000), C, D];
+    await start(A);
+    await vi.advanceTimersByTimeAsync(4000);
+    await push(status(A, 12, xf));
+    await push(status(A, 13, { ...xf, upNext: up(B) }));
+    await vi.advanceTimersByTimeAsync(3500);
+    await push(status(A, 17, { ...xf, upNext: up(B) }));
+    expect(names()).toEqual(["play", "enqueue", "enqueue"]);
+  });
+
+  it("sends a pause at once while only an /enqueue runs", async () => {
+    load();
+    slowEnqueue();
+    await start(A);
+    await push(status(A, 181, fast));
+    expect(names()).toEqual(["play", "enqueue"]);
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue", "pause"]);
+    const p = page.media.play();                      // the resume follows the pause, also at once
+    await vi.advanceTimersByTimeAsync(10);
+    await p;
+    expect(names()).toEqual(["play", "enqueue", "pause", "resume"]);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+  });
+
+  it("keeps a pause behind the /enqueue without the field", async () => {
+    load();
+    slowEnqueue();
+    await start(A);
+    await push(status(A, 181));
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue"]);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue", "pause"]);
+  });
+
+  it("does not let a pause overtake a command queued behind the /enqueue", async () => {
+    load();
+    slowEnqueue();
+    await start(A);
+    await push(status(A, 181, fast));
+    page.media.currentTime = 100;                     // a seek waits behind the enqueue
+    await vi.advanceTimersByTimeAsync(10);
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue"]);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue", "seek", "pause"]);
+  });
+
+  it("still sends a pause at once after a /play was skipped as stale", async () => {
+    load();
+    slowEnqueue();
+    let first: ((r: Reply) => void) | null = null;
+    replies.play = () => (first ? { ok: true } : new Promise<Reply>((r) => { first = r; }) as unknown as Reply);
+    page.media.src = srcOf(C);
+    void page.media.play().catch(() => {});           // runs, answers late
+    await vi.advanceTimersByTimeAsync(10);
+    page.media.src = srcOf(D);
+    void page.media.play().catch(() => {});           // waits behind it, then is skipped
+    await vi.advanceTimersByTimeAsync(10);
+    page.media.src = srcOf(A);
+    const p = page.media.play();
+    await vi.advanceTimersByTimeAsync(10);
+    (first as unknown as (r: Reply) => void)({ ok: true });
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, 0));
+    await p;
+    expect(names()).toEqual(["play", "play"]);
+    await push(status(A, 181, fast));
+    expect(names()).toEqual(["play", "play", "enqueue"]);
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "play", "enqueue", "pause"]);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+  });
+
+  it("keeps later commands behind a pause that went ahead", async () => {
+    load();
+    slowEnqueue();
+    let done: (r: Reply) => void = () => {};
+    replies.pause = () => new Promise<Reply>((r) => { done = r; }) as unknown as Reply;
+    await start(A);
+    await push(status(A, 181, fast));
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(10);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+    page.media.currentTime = 100;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue", "pause"]);
+    done({ ok: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names()).toEqual(["play", "enqueue", "pause", "seek"]);
+  });
+
+  it("pauses at the end at once with an /enqueue in flight, and takes the item out after it", async () => {
+    load();
+    slowEnqueue();
+    await start(A);
+    await push(status(A, 195, fast));                 // 5 s left
+    expect(names()).toEqual(["play", "enqueue"]);
+    await push(status(A, 199.5, fast), 1000);
+    expect(ended).toBe(1);
+    expect(names()).toEqual(["play", "enqueue", "pause"]);
+    answer({});
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, 199.8, { ...fast, playing: false, paused: true, upNext: upNext(B) }));
+    expect(names()).toEqual(["play", "enqueue", "pause", "dequeue"]);
+    expect(cmds[3]).toEqual(["dequeue", { id: "9102" }]);
+  });
+});

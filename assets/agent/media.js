@@ -4,6 +4,10 @@
 //   class AgentMedia (the <audio> stand-in) and its instance, media
 
 // ---- the stand-in for the <audio> element --------------------------------
+// a /play refused because the engine was (re)starting is sent once more when it is ready, at most
+// this long after (chosen: a cold start of the service with sign-in checks)
+const START_WAIT_MS = 90000;
+
 class AgentMedia extends EventTarget {
   constructor() {
     super();
@@ -131,7 +135,7 @@ class AgentMedia extends EventTarget {
     while (this._volWant !== null) {
       const v = this._volWant;
       this._volWant = null;
-      await send('volume', { v });
+      await send('volume', { v }, undefined, true);
     }
     this._volBusy = false;
   }
@@ -153,7 +157,7 @@ class AgentMedia extends EventTarget {
       this._ended = false;
       this._posAt = now();
       this._fire('play');
-      return send('resume').then((r) => {
+      return send('resume', undefined, undefined, true).then((r) => {
         if (gen !== this._gen) throw aborted();
         if (!r.ok) { this._paused = true; this._fire('pause'); throw aborted(); }
         this._posAt = now();
@@ -173,14 +177,32 @@ class AgentMedia extends EventTarget {
     const withNext = adopt ? null : seamWith(job);
     this._pending = (async () => {
       log(adopt ? 'adopt' : skip ? 'next' : 'play', job);
-      const r = adopt ? await (status.paused ? send('resume') : { ok: true })   // always yields, so that _pending is set before it is cleared
+      let r = adopt ? await (status.paused ? send('resume', undefined, undefined, true) : { ok: true })   // always yields, so that _pending is set before it is cleared
         : skip ? await this._skipTo(skip, job, gen, withNext)
-        : await send('play', { song: job.song, album: job.album, storefront: job.cc, ...(withNext && { next: withNext.song, nextAlbum: withNext.album }) }, () => gen !== this._gen);
-      if (withNext && !skip) seamWithDone(withNext, r);
+        : await this._play(job, gen, withNext);
+      // a /play the engine could not take because it was (re)starting, or one that a restart lost
+      // before the track showed (a service loss seen meanwhile): sent once more when it is ready
+      let retry = !adopt && !skip;
+      if (retry && r.retry && gen === this._gen) {
+        retry = false;
+        r = (await this._replay(job, gen)) || r;
+      }
       if (gen !== this._gen) throw aborted();
       if (!r.ok) throw this._fail(r.error || 'The player engine could not start this track.');
-      const s = (adopt || skip) && status.playing && matches(status, job) ? status : await waitStatus((x) => x.playing && matches(x, job), 15000);
+      const lost0 = lost;
+      const on = (x) => !!(x && x.playing && matches(x, job));
+      const back = (x) => retry && lost !== lost0 && !!x.ready;   // the service was lost and is ready again
+      let s = (adopt || skip) && on(status) ? status : await waitStatus((x) => on(x) || back(x), 15000);
       if (gen !== this._gen) throw aborted();
+      // lost and not ready again within those 15 s (a cold start): wait as long as for a refused /play
+      const gone = !s && retry && lost !== lost0;
+      if (gone || (s && !on(s))) {
+        r = (await this._replay(job, gen, s || undefined)) || { ok: false, error: 'The player engine did not come back.' };
+        if (gen !== this._gen) throw aborted();
+        if (!r.ok) throw this._fail(r.error || 'The player engine could not start this track.');
+        s = await waitStatus(on, 15000);
+        if (gen !== this._gen) throw aborted();
+      }
       if (!s) throw this._fail('The player engine did not start this track.');
       this._pending = null;
       this._loaded = true;
@@ -195,13 +217,31 @@ class AgentMedia extends EventTarget {
       this._fire('canplay');
       if (job.startMs > 1000) this.currentTime = job.startMs / 1000;
       if (this._paused) {                             // paused while it was loading
-        send('pause');
+        send('pause', undefined, undefined, true);
         this._fire('pause');
       } else this._fire('playing');
       log('playing', job.title, 'dur', this._dur);
     })();
     this._pending.catch(() => {});
     return this._pending;
+  }
+
+  // the /play of job, taking withNext (seamWith()) along
+  async _play(job, gen, withNext) {
+    const r = await send('play', { song: job.song, album: job.album, storefront: job.cc, ...(withNext && { next: withNext.song, nextAlbum: withNext.album }) }, () => gen !== this._gen);
+    if (withNext) seamWithDone(withNext, r);
+    return r;
+  }
+
+  // the one retry of the /play of job: once the engine is ready again (s: a ready status seen
+  // after the restart), as a fresh /play; null if it is not ready within START_WAIT_MS or the item
+  // was replaced meanwhile
+  async _replay(job, gen, s) {
+    log('retry when the engine is ready', job);
+    if (!s) s = await waitStatus((x) => !!x.ready, START_WAIT_MS);   // a later status: the last one may predate the restart
+    if (!s || gen !== this._gen) return null;
+    seamDrop('retry');
+    return this._play(job, gen, seamWith(job));
   }
 
   // /next into the engine's next item (k, seamSkip()), taking withNext (seamWith()) along when
@@ -216,7 +256,7 @@ class AgentMedia extends EventTarget {
     if (gen !== this._gen) return { ok: true };
     if (s) return r;                                 // the engine starts it (also when it was paused)
     log('seamless: /next did not reach', k.song, r.ok ? '' : r.error || r);
-    seam.stale.push({ qid: k.qid, song: k.song, at: now() });   // taken out after the /play, like the rest
+    if (k.epoch === seam.epoch) seam.stale.push({ qid: k.qid, song: k.song, at: now() });   // taken out after the /play, like the rest
     seamDrop('next failed');
     return send('play', { song: job.song, album: job.album, storefront: job.cc }, () => gen !== this._gen);
   }
@@ -238,7 +278,7 @@ class AgentMedia extends EventTarget {
       this._pos = Number.isFinite(this._dur) ? Math.min(this._pos + (now() - this._posAt) / 1000, this._dur) : this._pos;
       clearTimeout(this._endTimer);
       this._endTimer = 0;
-      send('pause');
+      send('pause', undefined, undefined, true);
     }
     this._fire('pause');
   }
@@ -257,7 +297,9 @@ class AgentMedia extends EventTarget {
     if (handed) {
       seam.handoff = { song: seam.q.shift().song, at: now() };
     } else {
-      send('pause');         // keep the engine from continuing with a track of its own choosing
+      // keep the engine from continuing with a track of its own choosing (at once, also while an
+      // /enqueue runs, on a service that allows it; the item being added is taken out after it)
+      send('pause', undefined, undefined, true);
       seamDrop('ended without hand-over');
     }
     this._fire('ended');
@@ -270,7 +312,7 @@ class AgentMedia extends EventTarget {
       adoptVolume(s.volume);
     }
     seamStatus(s, this);
-    if (!this._loaded || busy || now() - lastCmdAt < 400 || this._seeking) return;
+    if (!this._loaded || held() || now() - lastCmdAt < 400 || this._seeking) return;
     const job = this._job;
     const np = s.nowPlaying;
 
