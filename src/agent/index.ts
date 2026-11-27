@@ -9,7 +9,7 @@
  *   commands.ts  page commands -> API paths (validated)
  *   index.ts     IPC, status polling, the page script
  */
-import { app, ipcMain, type BrowserWindow } from "electron";
+import { app, ipcMain, powerMonitor, type BrowserWindow } from "electron";
 import log from "electron-log/main";
 import fs from "fs";
 import { getAgentAutoplayOff, setAgentAutoplayOff } from "../config";
@@ -263,6 +263,27 @@ export function configure(state: Record<string, unknown>): void {
   }
 }
 
+/** The engine's state in a log line: engine, playing/paused/stopped, song, queue item, position. */
+function stateLine(state: Record<string, unknown>): string {
+  if (state.engine === undefined) return "no status yet";
+  if (state.engine !== "ready") return `engine ${String(state.engine)}`;
+  const np = state.nowPlaying as Record<string, unknown> | null | undefined;
+  const mode = state.playing === true ? "playing" : state.paused === true ? "paused" : "stopped";
+  const song = np ? ` ${String(np.songId || "?")} (item ${String(np.queueItemId || "?")})` : "";
+  const at = typeof np?.positionMs === "number" ? ` at ${(np.positionMs / 1000).toFixed(1)} s` : "";
+  return `engine ${state.ready === true ? "ready" : "not ready"}, ${mode}${song}${at}${state.agentHung === true ? ", agent hung" : ""}`;
+}
+
+/** Logs a change of the engine's state (not of the position), once. */
+let lastTransition = "";
+function logTransition(state: Record<string, unknown>): void {
+  const line = stateLine(state);
+  const key = line.replace(/ at [\d.]+ s/, "");
+  if (key === lastTransition) return;
+  lastTransition = key;
+  agentLog.info(`state: ${line}${state.engine === "missing" || state.engine === "failed" ? `: ${String(state.error)}` : ""}`);
+}
+
 /** Slow /status answers (timeouts) are held for this long before the engine is reported as starting. */
 const HUNG_MS = 60_000;
 let slowSince: number | null = null;
@@ -285,9 +306,13 @@ export async function poll(): Promise<void> {
       slowSince ??= Date.now();
       held = Date.now() - slowSince < HUNG_MS;
     } else if (isRefused(err) && !quitting) {
-      if (!startService()) state = { engine: "missing", error: agentMissing() };
+      // nothing listens: the service is gone (gone tells the page that a new one knows nothing
+      // of the old queue; a timeout or an error answer does not mean that)
+      state = { engine: "starting", gone: true };
+      if (!startService())
+        state = { engine: "missing", gone: true, error: agentMissing() };
       else if (startFailure())
-        state = { engine: "failed", error: startFailure() };
+        state = { engine: "failed", gone: true, error: startFailure() };
     }
   }
   polling = false;
@@ -298,20 +323,52 @@ export async function poll(): Promise<void> {
     const id = songIdOf(state);
     if (!id || id === loading) loading = null;
   }
+  logTransition(state);
   checkAbandoned(state);
   configure(state);
   liveWebContents(getWindow())?.send("agent:status", state);
 }
 
+/** An API path for the log: song IDs and plain values, without album or storefront. */
+const UNLOGGED = new Set(["album", "nextAlbum", "storefront"]);
+function logPath(p: string): string {
+  const [base, query = ""] = p.split("?", 2);
+  const kept = [...new URLSearchParams(query)]
+    .filter(([k]) => !UNLOGGED.has(k))
+    .map(([k, v]) => `${k}=${v}`);
+  return kept.length ? `${base}?${kept.join("&")}` : base;
+}
+
+/**
+ * A page command, logged with its answer and time (volume only at debug level: a drag sends
+ * many). A 503 "player not ready" (the engine is starting) or "the service is quitting" (an old
+ * engine on its way out; its status already reads not ready) is marked retry: the page may send
+ * the same command again once the status says the engine is ready.
+ */
+const RETRY_ERRORS = new Set(["player not ready", "the service is quitting"]);
 async function playerCommand(
   cmd: string,
   arg: unknown,
 ): Promise<Record<string, unknown>> {
   const fields =
     arg && typeof arg === "object" ? (arg as Record<string, unknown>) : {};
-  const reply = await request("POST", await commandPath(cmd, fields), 70_000);
+  const p = await commandPath(cmd, fields);
+  const start = Date.now();
+  let reply: Awaited<ReturnType<typeof request>>;
+  try {
+    reply = await request("POST", p, 70_000);
+  } catch (err: unknown) {
+    agentLog.warn(`POST ${logPath(p)} failed after ${Date.now() - start} ms: ${errorMessage(err)}`);
+    throw err;
+  }
+  agentLog[cmd === "volume" ? "debug" : "info"](
+    `POST ${logPath(p)} -> HTTP ${reply.status} (${Date.now() - start} ms)`,
+  );
   setTimeout(() => void poll(), 100);
-  return reply.json ?? { ok: false, error: `HTTP ${reply.status}` };
+  const json = reply.json ?? { ok: false, error: `HTTP ${reply.status}` };
+  return reply.status === 503 && RETRY_ERRORS.has(String(json.error))
+    ? { ...json, ok: false, retry: true }
+    : json;
 }
 
 /**
@@ -337,9 +394,10 @@ export async function stopEngine(): Promise<void> {
     }
   };
   if (autoplayOff) {
-    // A third of the budget for the two: the quit still needs its share.
+    // Two thirds of the budget for the two (a /autoplay the engine holds pending takes about
+    // 1 s to answer 202); the quit, which answers in milliseconds, still gets its share.
     await post("/stop", start + QUIT_WAIT_MS / 6);
-    if (await post("/autoplay?on=1", start + QUIT_WAIT_MS / 3)) markAutoplayOff(false);
+    if (await post("/autoplay?on=1", start + (QUIT_WAIT_MS * 2) / 3)) markAutoplayOff(false);
     else autoplayOff = false; // the next start tries again
   }
   await post(KEEP_SERVICE ? "/stop" : "/quit", start + QUIT_WAIT_MS);
@@ -379,14 +437,14 @@ export function initAgent(getMainWindow: () => BrowserWindow | null): void {
       }
       return reply;
     } catch (err: unknown) {
-      return {
-        ok: false,
-        error: !isRefused(err)
-          ? errorMessage(err)
-          : !process.env.AM_WEBUI_NO_SPAWN && !findAgent()
-            ? agentMissing()
-            : (startFailure() ?? "The player engine is not running yet."),
-      };
+      if (!isRefused(err)) return { ok: false, error: errorMessage(err) };
+      if (!process.env.AM_WEBUI_NO_SPAWN && !findAgent())
+        return { ok: false, error: agentMissing() };
+      const failure = startFailure();
+      // no service yet, but the poll starts one: the page may retry once it is ready
+      return failure || quitting
+        ? { ok: false, error: failure ?? "The player engine is not running yet." }
+        : { ok: false, error: "The player engine is not running yet.", retry: true };
     }
   });
 
@@ -395,6 +453,13 @@ export function initAgent(getMainWindow: () => BrowserWindow | null): void {
       agentLog.info(`[hook] ${String(line).slice(0, 2000)}`);
   };
   ipcMain.on("agent:log", onLog);
+
+  // Logged only, for incidents after a suspend (the engine is never told about it).
+  const onSuspend = (): void => agentLog.info(`system suspending: ${stateLine(lastStatus)}`);
+  const onResume = (): void =>
+    agentLog.info(`system resumed: last status before it: ${stateLine(lastStatus)}`);
+  powerMonitor.on("suspend", onSuspend);
+  powerMonitor.on("resume", onResume);
 
   const timer = setInterval(() => void poll(), POLL_MS);
   let engineStopped = false;
@@ -413,6 +478,8 @@ export function initAgent(getMainWindow: () => BrowserWindow | null): void {
     clearInterval(timer);
     ipcMain.removeHandler("agent:cmd");
     ipcMain.removeListener("agent:log", onLog);
+    powerMonitor.removeListener("suspend", onSuspend);
+    powerMonitor.removeListener("resume", onResume);
   });
   agentLog.info(`player service on 127.0.0.1:${PORT}`);
 }

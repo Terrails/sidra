@@ -5,17 +5,40 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const requestMock = vi.hoisted(() => vi.fn());
+/** What findAgent() and startFailure() answer. */
+const svc = vi.hoisted(() => ({ agent: null as string | null, failure: null as string | null }));
 vi.mock("../src/agent/service", () => ({
   agentMissing: () => "missing",
-  findAgent: () => null,
+  findAgent: () => svc.agent,
   isRefused: (e: unknown) => (e as { code?: string })?.code === "ECONNREFUSED",
   isTimeout: (e: unknown) => e instanceof Error && e.message === "timeout",
   PORT: 7654,
   request: requestMock,
-  startFailure: () => null,
+  startFailure: () => svc.failure,
   startService: () => true,
   STOREFRONT: "us",
 }));
+
+/**
+ * The parts of electron that index.ts uses, plus powerMonitor (not in test/setup.ts's
+ * stand-in). Hoisted, so every fresh load() of index.ts gets the same objects.
+ */
+const electron = vi.hoisted(() => {
+  const handlers = new Map<string, Set<() => void>>();
+  const powerMonitor = {
+    on: vi.fn((e: string, f: () => void) => handlers.set(e, (handlers.get(e) ?? new Set()).add(f))),
+    removeListener: vi.fn((e: string, f: () => void) => handlers.get(e)?.delete(f)),
+    emit: (e: string) => handlers.get(e)?.forEach((f) => f()),
+    reset: () => handlers.clear(),
+  };
+  return {
+    app: { getName: () => "Sidra", isPackaged: false, getPath: (n: string) => `/tmp/sidra-test/${n}`, on: vi.fn(), quit: vi.fn() },
+    ipcMain: { on: vi.fn(), handle: vi.fn(), removeHandler: vi.fn(), removeListener: vi.fn() },
+    net: { fetch: vi.fn() },
+    powerMonitor,
+  };
+});
+vi.mock("electron", () => electron);
 
 /** The stored marker: Sidra turned the engine's autoplay off (survives a load(), like a crash). */
 const marker = vi.hoisted(() => ({ off: false }));
@@ -59,6 +82,8 @@ beforeEach(() => {
   requestMock.mockReset();
   requestMock.mockImplementation(() => ok());
   marker.off = false;
+  svc.agent = null;
+  svc.failure = null;
 });
 
 afterEach(() => {
@@ -421,7 +446,8 @@ describe("stopEngine", () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(done).toBe(true);
     expect(posts()).toEqual(["/stop", "/autoplay?on=1", "/quit"]);
-    expect(requestMock.mock.calls[2][2]).toBe(2000); // the quit keeps two thirds
+    expect(requestMock.mock.calls[1][2]).toBe(1500); // /autoplay may wait for a pending answer (about 1 s)
+    expect(requestMock.mock.calls[2][2]).toBe(1000); // the quit keeps a third
   });
 
   it("restores autoplay although the request that turned it off got no answer", async () => {
@@ -500,5 +526,129 @@ describe("stopEngine", () => {
     await flush();
     await stopEngine();
     expect(posts()).toEqual(["/quit"]);
+  });
+});
+
+/** initAgent() with a stand-in window; cmd() sends a page command as the page would. */
+async function withAgent(env: Record<string, string> = {}) {
+  electron.ipcMain.handle.mockClear();
+  electron.powerMonitor.reset(); // the listeners of earlier tests' initAgent()
+  const m = await load(env);
+  const contents = {
+    isDestroyed: () => false,
+    send: () => {},
+    mainFrame: { url: "https://music.apple.com/us/new" },
+  };
+  m.initAgent((() => ({ isDestroyed: () => false, webContents: contents })) as never);
+  const handler = electron.ipcMain.handle.mock.calls[0][1] as (...a: unknown[]) => Promise<Record<string, unknown>>;
+  const event = { sender: contents, senderFrame: contents.mainFrame };
+  return { ...m, cmd: (name: string, arg: unknown = {}) => handler(event, name, arg) };
+}
+
+/** Everything the agent logger got (all levels share one stand-in). */
+const logged = async (): Promise<string[]> => {
+  const { default: log } = await import("electron-log/main");
+  return vi.mocked(log.scope("agent").info).mock.calls.map((c) => c.join(" "));
+};
+
+describe("retry marker", () => {
+  const play = { song: "1", album: "2", storefront: "gb" };
+
+  it("marks a 503 player not ready or service quitting, and nothing else", async () => {
+    const { cmd } = await withAgent();
+    requestMock.mockImplementationOnce(() => ok(503, { error: "player not ready" }));
+    expect(await cmd("play", play)).toEqual({ ok: false, error: "player not ready", retry: true });
+    requestMock.mockImplementationOnce(() => ok(503, { error: "the service is quitting" }));
+    expect(await cmd("play", play)).toEqual({
+      ok: false,
+      error: "the service is quitting",
+      retry: true,
+    });
+    requestMock.mockImplementationOnce(() => ok(503, { error: "busy" }));
+    expect(await cmd("play", play)).toEqual({ error: "busy" });
+    requestMock.mockImplementationOnce(() => ok(500, null));
+    expect(await cmd("play", play)).toEqual({ ok: false, error: "HTTP 500" });
+  });
+
+  it("marks a refused connection while the service can be started", async () => {
+    svc.agent = "/x/bin/amd";
+    const { cmd } = await withAgent();
+    requestMock.mockImplementation(refused);
+    expect(await cmd("play", play)).toEqual({
+      ok: false,
+      error: "The player engine is not running yet.",
+      retry: true,
+    });
+    svc.failure = "The player engine could not be started.";
+    expect(await cmd("play", play)).toEqual({ ok: false, error: svc.failure });
+    svc.agent = null;
+    expect(await cmd("play", play)).toEqual({ ok: false, error: "missing" });
+    requestMock.mockImplementation(timeout);
+    expect(await cmd("play", play)).toEqual({ ok: false, error: "timeout" });
+  });
+});
+
+describe("logs", () => {
+  beforeEach(async () => {
+    const { default: log } = await import("electron-log/main");
+    vi.mocked(log.scope("agent").info).mockClear();
+  });
+
+  it("logs each command with its answer and time, without album or storefront", async () => {
+    const { cmd } = await withAgent();
+    requestMock.mockImplementation(
+      () => new Promise((r) => setTimeout(() => r({ status: 200, json: { ok: true } }), 40)),
+    );
+    const done = cmd("play", { song: "11", album: "22", storefront: "gb", next: "33", nextAlbum: "44" });
+    await vi.advanceTimersByTimeAsync(40);
+    await done;
+    requestMock.mockImplementation(refused);
+    await cmd("pause");
+    const lines = (await logged()).filter((l) => l.startsWith("POST"));
+    expect(lines).toEqual([
+      "POST /play?song=11&queue=single&next=33 -> HTTP 200 (40 ms)",
+      "POST /pause failed after 0 ms: refused",
+    ]);
+  });
+
+  it("logs changes of the engine's state once, not the position", async () => {
+    const { poll } = await load();
+    const np = (positionMs: number, songId = "7") => ({ songId, queueItemId: "100", positionMs });
+    for (const s of [
+      { ready: true, playing: true, nowPlaying: np(1000) },
+      { ready: true, playing: true, nowPlaying: np(2000) },
+      { ready: true, paused: true, nowPlaying: np(2500) },
+      { ready: true, playing: true, nowPlaying: np(0, "8") },
+    ]) {
+      requestMock.mockImplementationOnce(() => ok(200, s));
+      await poll();
+    }
+    requestMock.mockImplementationOnce(refused);
+    await poll();
+    expect((await logged()).filter((l) => l.startsWith("state:"))).toEqual([
+      "state: engine ready, playing 7 (item 100) at 1.0 s",
+      "state: engine ready, paused 7 (item 100) at 2.5 s",
+      "state: engine ready, playing 8 (item 100) at 0.0 s",
+      "state: engine starting",
+    ]);
+  });
+
+  it("logs a suspend and a resume with the engine's state, and stops at quit", async () => {
+    const { poll } = await withAgent();
+    requestMock.mockImplementationOnce(() =>
+      ok(200, { ready: true, paused: true, nowPlaying: { songId: "7", queueItemId: "9", positionMs: 195_000 } }),
+    );
+    await poll();
+    electron.powerMonitor.emit("suspend");
+    electron.powerMonitor.emit("resume");
+    const lines = (await logged()).filter((l) => l.startsWith("system"));
+    expect(lines).toEqual([
+      "system suspending: engine ready, paused 7 (item 9) at 195.0 s",
+      "system resumed: last status before it: engine ready, paused 7 (item 9) at 195.0 s",
+    ]);
+    for (const [e, f] of electron.app.on.mock.calls as unknown as [string, () => void][])
+      if (e === "will-quit") f();
+    expect(electron.powerMonitor.removeListener).toHaveBeenCalledWith("suspend", expect.any(Function));
+    expect(electron.powerMonitor.removeListener).toHaveBeenCalledWith("resume", expect.any(Function));
   });
 });
