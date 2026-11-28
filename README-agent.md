@@ -294,7 +294,11 @@ It checks: the hook attaches and the quality button appears; play, pause, seek +
 seamless transitions (crossfade and then the engine's autoplay set at start-up; with crossfade on,
 which the mock ignores, and off, the next song takes over at the end without
 `/play` or `/pause`; a skip while the next song is queued; the old pause at the end with a mock
-without the queue API);
+without the queue API); MusicKit's repeat-all (the last song wraps to the first) and shuffle (three
+songs, two changes in MusicKit's shuffled order) hand over without `/play` or `/pause`; with a mock
+whose `/enqueue` answers an empty `queueItemId` (`MOCK_ENQUEUE_NO_ID=1`) the hand-over and a skip
+still work without `/play` or `/dequeue`; a click while the service restarts (`POST /mock/restart`)
+plays once the service is ready, its `/play` sent a second time;
 the "Engine not responding" badge shows and clears; a page reload pauses playback, also a track
 that is still loading; quitting Sidra sends `/stop`, `/autoplay?on=1` and `POST /quit`; without a service to start, the badge
 says "Engine not found" (no path in the page) and the reason is logged; with a stand-in `bin/amd`
@@ -303,8 +307,10 @@ with `AM_WEBUI_AGENT=0` the page runs without the hook and without `window.amAge
 playback). It first runs `scripts/run-with-agent.sh --prepare-only`, and stops waiting for a
 phase as soon as that Sidra has exited. It needs network (music.apple.com and the iTunes
 lookup), `node`, `curl`, `timeout` (coreutils) and a Wayland or X11 session (the windows stay
-hidden; Electron's headless ozone platform does not lay out the player bar). `SMOKE_PORT`, `SMOKE_CDP_PORT`, `SMOKE_SONGS` and
-`SMOKE_ELECTRON_ARGS` are described at the top of the script. On failure the logs are kept and
+hidden; Electron's headless ozone platform does not lay out the player bar). `SMOKE_PORT`, `SMOKE_CDP_PORT`, `SMOKE_SONGS`, `SMOKE_SONG3` (a third song of
+the same album, for shuffle) and `SMOKE_ELECTRON_ARGS` are described at the top of the script; the
+no-ID and restart phases run a second Sidra and mock, on `SMOKE_PORT`+4 and DevTools port
+`SMOKE_CDP_PORT`+4, so a parallel run needs ports five apart. On failure the logs are kept and
 their directory is printed.
 
 By hand, against a mock on port 7699:

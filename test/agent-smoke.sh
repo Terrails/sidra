@@ -11,6 +11,12 @@
 #            along, next=, instead of an /enqueue); a skip while the second is queued moves the engine on into
 #            it with /next (no /play or /dequeue); a mock without the queue API (POST /mock/seamless?on=0)
 #            gets the old pause at the end and /play
+#   modes    MusicKit's repeat-all (the last song wraps to the first) and shuffle (three songs, two
+#            changes in MusicKit's order): hand-overs without /play or /pause (test/agent-smoke-modes.js)
+#   noid     a second Sidra and mock (MOCK_ENQUEUE_NO_ID=1: /enqueue answers queueItemId "" but queues
+#            the item): the hand-over and a skip still work, no /play, no /dequeue
+#   restart  the same Sidra: a click while the service restarts (POST /mock/restart, not ready for
+#            6 s) plays once the service is ready, the /play sent twice (503, then accepted)
 #   badge    the "engine not responding" badge (the mock's POST /mock/hang) shows and clears
 #   reload   a page reload pauses playback, also a track that is still loading
 #   quit     quitting Sidra (SIGTERM) sends POST /quit to the service, after a /stop and the
@@ -29,9 +35,12 @@
 # The mock is $AM_AGENT_DIR/test/mock-daemon.mjs; the real service is never started (the
 # "failed" phase starts a stand-in bin/amd that only prints a line and exits 1).
 # SMOKE_PORT (default 7699) is the mock's port, SMOKE_CDP_PORT (default 9362) the first of the
-# four DevTools ports. SMOKE_ELECTRON_ARGS (default none) are extra Electron arguments.
+# five DevTools ports (SMOKE_CDP_PORT..+4; the mocks use SMOKE_PORT..+4).
+# SMOKE_ELECTRON_ARGS (default none) are extra Electron arguments.
 # SMOKE_SONGS (default "617154353 617154366") are two consecutive catalogue song IDs of one album
 # that the page plays; the mock looks their titles up in the public iTunes lookup API.
+# SMOKE_SONG3 (default 617154354) is a third song of that album, for the shuffle scenario.
+# The noid/restart phase uses a second mock on SMOKE_PORT+4 and DevTools port SMOKE_CDP_PORT+4.
 SELF="$(readlink -f "$0")"
 T="$(dirname "$SELF")"
 SIDRA="$(dirname "$T")"
@@ -52,7 +61,8 @@ is_id() { case $1 in ''|*[!0-9]*) return 1;; esac; }
 if [ $# != 2 ] || ! is_id "$1" || ! is_id "$2"; then
     echo "agent-smoke: SMOKE_SONGS must be two numeric song IDs" >&2; exit 2
 fi
-SONG1=$1 SONG2=$2
+SONG1=$1 SONG2=$2 SONG3=${SMOKE_SONG3:-617154354}
+is_id "$SONG3" || { echo "agent-smoke: SMOKE_SONG3 must be a numeric song ID" >&2; exit 2; }
 for tool in node curl timeout; do
     command -v "$tool" > /dev/null || { echo "agent-smoke: $tool is needed" >&2; exit 2; }
 done
@@ -64,18 +74,20 @@ CDP=${SMOKE_CDP_PORT:-9362}
 CDP_MISSING=$((CDP + 1))
 CDP_UPSTREAM=$((CDP + 2))
 CDP_FAILED=$((CDP + 3))
+CDP_NOID=$((CDP + 4))
+PORT_NOID=$((PORT + 4))
 ELECTRON_ARGS=${SMOKE_ELECTRON_ARGS-}
 FAIL=0
 
 # On failure the logs stay in $TMP.
 cleanup() {
-    pkill -f "$TMP" 2>/dev/null; kill "$MOCK" 2>/dev/null; sleep 0.5
+    pkill -f "$TMP" 2>/dev/null; kill "$MOCK" $MOCK2 2>/dev/null; sleep 0.5
     if [ "$FAIL" = 0 ]; then rm -rf "$TMP"; else echo "agent-smoke: logs kept in $TMP" >&2; fi
 }
 trap cleanup EXIT
 trap 'FAIL=1; exit 130' INT TERM
-for f in agent-smoke.js agent-smoke-seamless.js; do
-    sed -e "s/__SONG1__/$SONG1/g" -e "s/__SONG2__/$SONG2/g" "$T/$f" > "$TMP/$f"
+for f in agent-smoke.js agent-smoke-seamless.js agent-smoke-modes.js; do
+    sed -e "s/__SONG1__/$SONG1/g" -e "s/__SONG2__/$SONG2/g" -e "s/__SONG3__/$SONG3/g" "$T/$f" > "$TMP/$f"
 done
 
 # The service writes its API token into the prefix; the mock accepts "mocktoken".
@@ -84,6 +96,7 @@ printf mocktoken > "$TMP/prefix/drive_c/users/x/AppData/Local/AppleMusicWrapper/
 # MOCK_AUTOPLAY=1: with crossfade on, Sidra must turn the engine's autoplay off (seamless phase)
 MOCK_AUTOPLAY=1 node "$MOCK_JS" "$PORT" > "$TMP/mock.log" 2>&1 &
 MOCK=$!
+MOCK2=
 sleep 0.5
 kill -0 "$MOCK" 2>/dev/null || { head -5 "$TMP/mock.log"; echo "agent-smoke: mock service did not start (port $PORT busy? SMOKE_PORT=...)"; exit 1; }
 
@@ -121,11 +134,12 @@ SETTLE_SECS=${SMOKE_SETTLE_SECS:-4}
 SETTLED='(() => { try { if (!(HOOKED_EXPR && MusicKit.getInstance())) return "not ready"; return "ready " + (window.__smokeDoc ||= Math.random().toString(36).slice(2)) + " " + location.href; } catch (e) { return "not ready"; } })()'
 wait_settled() {
     expr=$(printf '%s' "$SETTLED" | sed "s/HOOKED_EXPR/$(printf '%s' "$HOOKED" | sed 's/[&|\\]/\\&/g')/")
-    i=0 same=0 last=
+    i=0 same=0 last= first=
     while [ $i -lt "$2" ]; do
         cur=$(timeout 10 node "$T/cdp.mjs" "$1" -e "$expr" 2>/dev/null)
         case $cur in
-        ready*) if [ "$cur" = "$last" ]; then same=$((same + 1)); else same=1; [ -n "$last" ] && echo "  page changed while settling: $cur"; fi
+        ready*) [ -n "$first" ] || first=$(date +%s)
+                if [ "$cur" = "$last" ]; then same=$((same + 1)); else same=1; [ -n "$last" ] && echo "  page changed while settling, $(($(date +%s) - first)) s after the first ready: $cur"; fi
                 last=$cur
                 [ $same -ge "$SETTLE_SECS" ] && return 0;;
         *) same=0 last=;;
@@ -139,9 +153,11 @@ wait_settled() {
 
 # the mock's agent watchdog: hang (call name $1) or recover (no argument)
 mock_hang() { curl -s -m 5 -X POST -H "Authorization: Bearer mocktoken" "http://127.0.0.1:$PORT/mock/hang?call=$1" > /dev/null; }
+# the mock the scenario helpers talk to and its log: the first one, or the second one (noid phase)
+MPORT=$PORT MLOG="$TMP/mock.log"
 
 # a POST to the mock ($1: path and query)
-mock_post() { curl -s -m 5 -X POST -H "Authorization: Bearer mocktoken" "http://127.0.0.1:$PORT$1" > /dev/null; }
+mock_post() { curl -s -m 5 -X POST -H "Authorization: Bearer mocktoken" "http://127.0.0.1:$MPORT$1" > /dev/null; }
 
 # the mock's playing/paused state and song ID
 mock_state() { curl -s -m 5 -H "Authorization: Bearer mocktoken" "http://127.0.0.1:$PORT/status" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const s=JSON.parse(d);console.log(s.playing?"playing":s.paused?"paused":"stopped",s.nowPlaying?.songId??"-")})'; }
@@ -156,16 +172,15 @@ check() {
     done
 }
 
-# a seamless-transition scenario on DevTools port $1 (test/agent-smoke-seamless.js in mode $2,
-# reported as $3). Each pattern after them must appear in the page's report, or with a leading
-# + in what the mock saw after the scenario's first /play, or with a leading - must not.
-check_seam() {
-    port=$1 mode=$2 name=$3; shift 3
-    sed "s/__MODE__/$mode/g" "$TMP/agent-smoke-seamless.js" > "$TMP/seam-$name.js"
-    mark=$(wc -l < "$TMP/mock.log")
-    out=$(timeout 90 node "$T/cdp.mjs" "$port" "$TMP/seam-$name.js" 2>&1)
-    echo "  $name: $out"
-    saw=$(tail -n +$((mark + 1)) "$TMP/mock.log" | sed -n "/POST \/play?.*song=$SONG1/,\$p" | tail -n +2)
+# a scenario script $2 on DevTools port $1, reported as $3. Each pattern after them must appear in
+# the page's report, or with a leading + in what the mock saw after the scenario's first /play, or
+# with a leading - must not. The page's playback is stopped afterwards.
+check_scenario() {
+    port=$1 script=$2 name=$3; shift 3
+    mark=$(wc -l < "$MLOG")
+    out=$(timeout 150 node "$T/cdp.mjs" "$port" "$script" 2>&1)
+    echo "$out" | sed "s/^/  $name: /"
+    saw=$(tail -n +$((mark + 1)) "$MLOG" | sed -n "/POST \/play?/,\$p" | tail -n +2)
     for pat in "$@"; do
         case $pat in
         +*) echo "$saw" | grep -q -- "${pat#+}" || { echo "  $name: FAILED, the service did not see: ${pat#+}"; FAIL=1; };;
@@ -174,6 +189,21 @@ check_seam() {
         esac
     done
     node "$T/cdp.mjs" "$port" -e 'MusicKit.getInstance().stop().then(() => 1)' > /dev/null; sleep 1
+}
+
+# a seamless-transition scenario on DevTools port $1 (test/agent-smoke-seamless.js in mode $2,
+# reported as $3); patterns as for check_scenario
+check_seam() {
+    port=$1 mode=$2 name=$3; shift 3
+    sed "s/__MODE__/$mode/g" "$TMP/agent-smoke-seamless.js" > "$TMP/seam-$name.js"
+    check_scenario "$port" "$TMP/seam-$name.js" "$name" "$@"
+}
+
+# repeat-all and shuffle (test/agent-smoke-modes.js in mode $2, reported as $3); patterns as for check_scenario
+check_mode() {
+    port=$1 mode=$2 name=$3; shift 3
+    sed "s/__MODE__/$mode/g" "$TMP/agent-smoke-modes.js" > "$TMP/modes-$name.js"
+    check_scenario "$port" "$TMP/modes-$name.js" "$name" "$@"
 }
 
 check_seamless() {
@@ -185,12 +215,37 @@ check_seamless() {
     mock_post "/quality?q=aac"; sleep 1
     check_seam "$1" end crossfade-aac 'item=second state=2' 'left=[01]\.' '+now playing .* next ' '-POST /enqueue?.*song='"$SONG2" '+crossfade on, no effect) into' '-POST /play' '-POST /pause'
     mock_post "/quality?q=lossless"
-    mock_post "/crossfade?on=0"
+    mock_post "/crossfade?on=0"; sleep 1   # Sidra learns of the new settings from its 250 ms status poll
     check_seam "$1" end gapless 'item=second state=2' 'left=[01]\.' '+POST /enqueue?.*song='"$SONG2" '+end, gapless into' '-POST /play' '-POST /pause'
     check_seam "$1" skip skip 'item=second state=2' '+POST /enqueue' '+POST /next' '-POST /play' '-POST /dequeue'
     mock_post "/mock/seamless?on=0"
     check_seam "$1" end fallback 'item=second state=2' '+POST /pause' '+POST /play?.*song='"$SONG2" '-POST /enqueue'
     mock_post "/mock/seamless?on=1"
+}
+
+# MusicKit's repeat-all and shuffle, gapless (crossfade off, lossless, as check_seamless leaves the mock)
+check_modes() {
+    check_mode "$1" repeat repeat-all 'wrap: moved on.*left=[01]\.' '+POST /enqueue?.*song='"$SONG1" '+end, gapless into' '-POST /play' '-POST /pause' '-POST /next' '-POST /dequeue'
+    check_mode "$1" shuffle shuffle 'shuffle=1' 'first: moved on.*left=[01]\.' 'second: moved on.*left=[01]\.' '+POST /enqueue' '+end, gapless into' '-POST /play' '-POST /pause' '-POST /next' '-POST /dequeue'
+}
+
+# an /enqueue answer without queueItemId (the second mock has MOCK_ENQUEUE_NO_ID=1): the item is matched
+# by song, the hand-over and the skip work, and nothing is dequeued blindly
+check_noid() {
+    check_seam "$1" end noid-end 'item=second state=2' 'left=[01]\.' '+POST /enqueue?.*song='"$SONG2" '+end, gapless into' '-POST /play' '-POST /pause' '-POST /dequeue'
+    check_seam "$1" skip noid-skip 'item=second state=2' '+POST /enqueue' '+POST /next' '-POST /play' '-POST /dequeue'
+}
+
+# a click while the service restarts (07.13): the first /play meets 503 "player not ready", Sidra sends it
+# once more when the service is ready
+check_restart() {
+    node "$T/cdp.mjs" "$1" -e 'MusicKit.getInstance().stop().then(() => 1)' > /dev/null; sleep 1
+    mock_post "/mock/restart?ms=6000"
+    check_mode "$1" restart restart 'start: played item=first state=2 after \([5-9]\|[1-5][0-9]\)\.' '+POST /play?.*song='"$SONG1" '+now playing'
+    plays=$(tail -n +$((mark + 1)) "$MLOG" | grep -c "POST /play?.*song=$SONG1")
+    nows=$(tail -n +$((mark + 1)) "$MLOG" | grep -c "now playing")
+    if [ "$plays" = 2 ] && [ "$nows" = 1 ]; then echo "  restart: /play sent twice (503, then accepted), started once"
+    else echo "  restart: FAILED, /play sent $plays times (expected 2), started $nows times (expected 1)"; FAIL=1; fi
 }
 
 # the page on DevTools port $1 shows a hung engine (expression $2 true) and clears it again
@@ -238,11 +293,27 @@ if wait_page "$CDP" "$HOOKED" 120 && wait_settled "$CDP" 60; then
     echo "  hook: attached, quality button shown, page settled"
     check "$CDP" "$TMP/agent-smoke.js" player 'state=2 item=' 'paused state=3' 'after seek t=6' 'next item='
     check_seamless "$CDP"
+    check_modes "$CDP"
     check_hung "$CDP" '!!document.querySelector(".amagent-stuck:not([hidden])")?.offsetParent'
     check_reload "$CDP"
     check_quit sidra-profile
 else echo "  hook: FAILED, not attached (log: $TMP/sidra.log)"; FAIL=1; tail -n 20 "$TMP/sidra.log"; fi
 pkill -f "$TMP/sidra-profile"
+
+echo "Sidra against a service that answers /enqueue without a queue item ID, and restarts:"
+MOCK_ENQUEUE_NO_ID=1 node "$MOCK_JS" "$PORT_NOID" > "$TMP/mock-noid.log" 2>&1 &
+MOCK2=$!
+sleep 0.5
+if kill -0 "$MOCK2" 2>/dev/null; then
+    MPORT=$PORT_NOID MLOG="$TMP/mock-noid.log"
+    sidra noid-profile "$CDP_NOID" noid.log AM_PORT="$PORT_NOID" AM_WEBUI_NO_SPAWN=1
+    if wait_page "$CDP_NOID" "$HOOKED" 120 && wait_settled "$CDP_NOID" 60; then
+        check_noid "$CDP_NOID"
+        check_restart "$CDP_NOID"
+    else echo "  noid: FAILED, hook not attached (log: $TMP/noid.log)"; FAIL=1; tail -n 20 "$TMP/noid.log"; fi
+    pkill -f "$TMP/noid-profile"
+    MPORT=$PORT MLOG="$TMP/mock.log"
+else echo "  noid: FAILED, second mock service did not start (port $PORT_NOID busy?)"; FAIL=1; fi
 
 echo "Sidra without a service to start:"
 # AM_AGENT_DIR names an empty directory and nothing listens on the port: the badge must say so.
@@ -286,5 +357,6 @@ if grep -q "player service on" "$TMP/upstream.log" "$TMP/upstream-profile/logs/"
 else echo "  upstream: agent not started"; fi
 
 echo "mock service saw:"; grep -v "mock on" "$TMP/mock.log" | sed 's/^/  /'
+echo "second mock service (no queue item ID) saw:"; grep -v "mock on" "$TMP/mock-noid.log" | sed 's/^/  /'
 [ $FAIL = 0 ] && echo "agent-smoke: OK" || echo "agent-smoke: FAILED"
 exit $FAIL
