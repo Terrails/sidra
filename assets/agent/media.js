@@ -14,7 +14,7 @@ class AgentMedia extends EventTarget {
     Object.assign(this, {
       id: '', title: '', autoplay: false, controls: false, muted: false, loop: false, preload: 'metadata',
       playbackRate: 1, defaultPlaybackRate: 1, error: null, readyState: 0, networkState: 0,
-      _src: '', _job: null, _gen: 0, _loaded: false, _paused: true, _ended: false, _seeking: false,
+      _src: '', _job: null, _gen: 0, _loaded: false, _lostAt: 0, _paused: true, _ended: false, _seeking: false,
       _pos: 0, _posAt: 0, _dur: NaN, _vol: 1, _volKnown: false, _volBusy: false, _volWant: null,
       _pending: null, _miss: 0, _stopped: 0, _endTimer: 0, _endHand: false, _seekWant: null, _seekBusy: false, _attrs: new Map(),
     });
@@ -206,6 +206,7 @@ class AgentMedia extends EventTarget {
       if (!s) throw this._fail('The player engine did not start this track.');
       this._pending = null;
       this._loaded = true;
+      this._lostAt = lost;
       this.readyState = 4;
       this.networkState = 1;
       if (s.nowPlaying.durationMs) this._dur = s.nowPlaying.durationMs / 1000;
@@ -328,6 +329,17 @@ class AgentMedia extends EventTarget {
     const ready = seamReady(s);
     const patience = ready ? 12 : 3;
     if (!matches(s, job)) {
+      // paused when the service was lost (a restart): the new one knows nothing of the track, and
+      // MusicKit must not go on to the next song by itself; a resume plays it again from here
+      if (this._paused && lost !== this._lostAt) {
+        if (s.ready) {
+          this._loaded = false;
+          this._miss = 0;
+          job.startMs = Math.round(this._pos * 1000);
+          log('paused across a service restart: played again on resume', job);
+        }
+        return;
+      }
       // One player is assumed, so the engine leaving our track means it went on by itself
       // (its autoplay at the end) or lost it (agent restart): either way our item is over.
       if (++this._miss >= patience) this._finish('engine moved on');

@@ -21,6 +21,7 @@ interface Item {
 interface Media extends EventTarget {
   src: string;
   play(): Promise<void>;
+  pause(): void;
 }
 interface Page {
   media: Media;
@@ -69,7 +70,7 @@ function load(): void {
     },
     repeatMode: 0, continuous: true,
   });
-  for (const t of ["playing", "error"]) page.media.addEventListener(t, () => { events.push(t); });
+  for (const t of ["playing", "error", "ended"]) page.media.addEventListener(t, () => { events.push(t); });
 }
 
 const srcOf = (item: Item): string => "amagent:" + encodeURIComponent(JSON.stringify(page.jobFor(item)));
@@ -201,5 +202,24 @@ describe("retrying a /play after an engine restart", () => {
     expect(await p).toBe("NotSupportedError");
     await push(status(null), 20_000);
     expect(plays()).toEqual(["101"]);
+  });
+
+  it("keeps a paused item across a restart and plays it again from its position on resume", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: { songId: A.id, title: A.title, positionMs: 40_000, durationMs: A.playbackDuration, queueItemId: "9101" } }));
+    expect(await p).toBe("played");
+    page.media.pause();
+    await push(status(A, { playing: false, paused: true, nowPlaying: { songId: A.id, title: A.title, positionMs: 41_000, durationMs: A.playbackDuration, queueItemId: "9101" } }), 1000);
+    await push({ engine: "starting", gone: true }, 5000);
+    for (let i = 0; i < 20; i++) await push(status(null), 250);   // the new service plays nothing
+    expect(events).not.toContain("ended");
+    expect(plays()).toEqual(["101"]);
+    const q = page.media.play().then(() => "played", (e: DOMException) => e.name);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(plays()).toEqual(["101", "101"]);
+    await push(status(A), 2000);
+    expect(await q).toBe("played");
+    expect(cmds.some(([n, a]) => n === "seek" && Number(a.ms) >= 40_000)).toBe(true);
   });
 });

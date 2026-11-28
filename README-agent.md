@@ -271,7 +271,8 @@ then on, near the end as above.
 When the service is restarted (Sidra's main process finds nothing listening on the port and marks
 the status `gone`), the hook forgets what it had queued in the engine instead of sending
 `/dequeue`: the queue item IDs belonged to the old process. A status that is only late or answered
-with an error (a `/status` held too long) leaves the queue alone. A song whose `/play` meets the
+with an error (a `/status` held too long) leaves the queue alone. A song that was paused stays paused
+across the restart, and play starts it again from where it was (a fresh `/play` and a seek). A song whose `/play` meets the
 service while it is (re)starting (connection refused while Sidra can start it, or 503
 `player not ready`, or 503 `the service is quitting` from the old one; the main process marks the
 answer `retry`), or whose track was lost to a restart
