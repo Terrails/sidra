@@ -61,7 +61,9 @@ const seam = {
 };
 
 const seamOn = (s) => !!cfg.seamless && !seam.off && !!s && Array.isArray(s.upNext);
-const seamFade = (s) => (s && s.crossfade && s.crossfade.on && s.crossfade.seconds > 0 ? s.crossfade.seconds * 1000 : 0);
+// only the AAC player crossfades (the lossless one never reads the setting; a service that reports
+// no quality is taken to crossfade)
+const seamFade = (s) => (s && (s.quality === undefined || s.quality === 'aac') && s.crossfade && s.crossfade.on && s.crossfade.seconds > 0 ? s.crossfade.seconds * 1000 : 0);
 // two items ahead: the engine's AAC player decides about a crossfade when it starts an item
 const seamAhead = (s) => !!s && s.quality === 'aac' && seamFade(s) > 0 && !seam.noEnd;
 const seamMin = (s) => (s && typeof s.duringEnqueue === 'boolean' ? SEAM_MIN_FAST_MS : SEAM_MIN_MS);

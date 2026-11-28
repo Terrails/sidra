@@ -399,6 +399,15 @@ describe("two items ahead (AAC with crossfade)", () => {
     expect(names()).toEqual(["play", "enqueue"]);
   });
 
+  it("does not count the crossfade at lossless: a seek to 10 s before the end still enqueues", async () => {
+    load();
+    const extra = { quality: "lossless", crossfade: { on: true, seconds: 8 }, duringEnqueue: false };
+    await start(A);
+    await vi.advanceTimersByTimeAsync(4000);
+    await push(status(A, 190, extra));
+    expect(cmds[1]).toEqual(enq("102"));
+  });
+
   it("queues nothing without upNext or with AM_WEBUI_SEAMLESS=0", async () => {
     load(false);
     await start(A);
