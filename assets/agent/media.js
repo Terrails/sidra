@@ -329,6 +329,9 @@ class AgentMedia extends EventTarget {
     const ready = seamReady(s);
     const patience = ready ? 12 : 3;
     if (!matches(s, job)) {
+      // a service that is not ready (starting, or quitting: it shows nothing playing before it
+      // goes) says nothing about our track
+      if (s.ready !== true) return;
       // paused when the service was lost (a restart): the new one knows nothing of the track, and
       // MusicKit must not go on to the next song by itself; a resume plays it again from here
       if (this._paused && lost !== this._lostAt) {

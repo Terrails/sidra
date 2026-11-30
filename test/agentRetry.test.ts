@@ -211,6 +211,7 @@ describe("retrying a /play after an engine restart", () => {
     expect(await p).toBe("played");
     page.media.pause();
     await push(status(A, { playing: false, paused: true, nowPlaying: { songId: A.id, title: A.title, positionMs: 41_000, durationMs: A.playbackDuration, queueItemId: "9101" } }), 1000);
+    for (let i = 0; i < 6; i++) await push(status(null, { ready: false }), 250);   // the old one quitting
     await push({ engine: "starting", gone: true }, 5000);
     for (let i = 0; i < 20; i++) await push(status(null), 250);   // the new service plays nothing
     expect(events).not.toContain("ended");
