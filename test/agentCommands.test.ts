@@ -3,7 +3,7 @@
 import { net } from "electron";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { commandPath, crossfadeSetting } from "../src/agent/commands";
+import { atmosSetting, commandPath, crossfadeSetting } from "../src/agent/commands";
 
 const fetchMock = vi.mocked(net.fetch);
 
@@ -183,5 +183,21 @@ describe("crossfadeSetting", () => {
 
   it.each(["13", "-1", "1.5", "on", "6s", "100"])("refuses %j", (raw) => {
     expect(() => crossfadeSetting(raw)).toThrow("AM_WEBUI_CROSSFADE");
+  });
+});
+
+describe("atmosSetting", () => {
+  it.each([[undefined], [""], ["  "]])("leaves the engine's setting for %j", (raw) => {
+    expect(atmosSetting(raw)).toBeNull();
+  });
+
+  it("takes auto, on and off", () => {
+    expect(atmosSetting("auto")).toBe("auto");
+    expect(atmosSetting(" On ")).toBe("on");
+    expect(atmosSetting("off")).toBe("off");
+  });
+
+  it.each(["0", "1", "always", "automatic"])("refuses %j", (raw) => {
+    expect(() => atmosSetting(raw)).toThrow("AM_WEBUI_ATMOS");
   });
 });

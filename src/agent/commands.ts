@@ -107,3 +107,17 @@ export function crossfadeSetting(
   const seconds = Number(v);
   return seconds ? { on: true, seconds } : { on: false, seconds: null };
 }
+
+/** The engine's Dolby Atmos setting (POST /atmos). */
+export type AtmosMode = "auto" | "on" | "off";
+
+/**
+ * AM_WEBUI_ATMOS: unset or empty leaves the engine's setting (null), else auto, on or off;
+ * anything else throws.
+ */
+export function atmosSetting(raw: string | undefined): AtmosMode | null {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (!v) return null;
+  if (v === "auto" || v === "on" || v === "off") return v;
+  throw new Error(`AM_WEBUI_ATMOS=${JSON.stringify(v.slice(0, 40))} is not auto, on or off`);
+}

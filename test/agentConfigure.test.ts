@@ -47,7 +47,7 @@ vi.mock("../src/config", () => ({
   setAgentAutoplayOff: (off: boolean) => (marker.off = off),
 }));
 
-const ENV = ["AM_WEBUI_CROSSFADE", "AM_WEBUI_SEAMLESS", "AM_WEBUI_KEEP_SERVICE"] as const;
+const ENV = ["AM_WEBUI_CROSSFADE", "AM_WEBUI_SEAMLESS", "AM_WEBUI_KEEP_SERVICE", "AM_WEBUI_ATMOS"] as const;
 const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 
 const ok = (status = 200, json: Record<string, unknown> | null = { ok: true }) =>
@@ -131,6 +131,24 @@ describe("configure", () => {
     m.configure(status({ autoplay: false }));
     await flush();
     expect(posts()).toEqual([]);
+  });
+
+  it("sets the Atmos setting once with AM_WEBUI_ATMOS, and only on a service that has it", async () => {
+    let m = await load({ AM_WEBUI_ATMOS: "off", AM_WEBUI_SEAMLESS: "0" });
+    m.configure(status({ atmos: "auto" }));
+    await flush();
+    m.configure(status({ atmos: "auto" })); // status not updated yet
+    await flush();
+    m.configure(status({ atmos: "off" }));
+    await flush();
+    expect(posts()).toEqual(["/atmos?mode=off"]);
+    m = await load({ AM_WEBUI_ATMOS: "off", AM_WEBUI_SEAMLESS: "0" });
+    m.configure(status());
+    m.configure(status({ atmos: "unknown" }));
+    m = await load({ AM_WEBUI_SEAMLESS: "0" });
+    m.configure(status({ atmos: "auto" }));
+    await flush();
+    expect(posts()).toEqual(["/atmos?mode=off"]);
   });
 
   it("leaves a service without these settings alone", async () => {

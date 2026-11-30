@@ -16,7 +16,7 @@ import { getAgentAutoplayOff, setAgentAutoplayOff } from "../config";
 import { isAllowedNavigationUrl } from "../musicService";
 import { getAssetPath } from "../paths";
 import { errorMessage, liveWebContents } from "../utils";
-import { commandPath, crossfadeSetting } from "./commands";
+import { atmosSetting, commandPath, crossfadeSetting } from "./commands";
 import {
   agentMissing,
   findAgent,
@@ -50,6 +50,19 @@ const SEAMLESS = process.env.AM_WEBUI_SEAMLESS !== "0";
 const CROSSFADE = ((): ReturnType<typeof crossfadeSetting> => {
   try {
     return crossfadeSetting(process.env.AM_WEBUI_CROSSFADE);
+  } catch (err: unknown) {
+    agentLog.warn(`${errorMessage(err)}: leaving the engine's setting`);
+    return null;
+  }
+})();
+/**
+ * AM_WEBUI_ATMOS: unset leaves the engine's setting, else auto, on or off (atmosSetting()).
+ * With auto or on, songs with a Dolby Atmos version play on the engine's CoreMedia player,
+ * which never crossfades; off lets them crossfade.
+ */
+const ATMOS = ((): ReturnType<typeof atmosSetting> => {
+  try {
+    return atmosSetting(process.env.AM_WEBUI_ATMOS);
   } catch (err: unknown) {
     agentLog.warn(`${errorMessage(err)}: leaving the engine's setting`);
     return null;
@@ -168,6 +181,7 @@ interface Setting {
 const newSetting = (): Setting => ({ done: false, busy: false, tries: 0, next: 0 });
 let crossfadeSet = newSetting();
 let autoplaySet = newSetting();
+let atmosSet = newSetting();
 /** Whether the crossfade request changed the engine (else the status tells). */
 let crossfadeApplied = false;
 /** Counts connections, so an answer to a request of a lost one is ignored. */
@@ -189,6 +203,7 @@ function resetConfigured(): void {
   connection += 1;
   crossfadeSet = newSetting();
   autoplaySet = newSetting();
+  atmosSet = newSetting();
   crossfadeApplied = false;
 }
 
@@ -239,6 +254,12 @@ export function configure(state: Record<string, unknown>): void {
         `/crossfade?on=${CROSSFADE.on ? 1 : 0}${CROSSFADE.seconds !== null ? `&s=${CROSSFADE.seconds}` : ""}`,
         () => (crossfadeApplied = true),
       );
+  }
+  // a service without the setting (no atmos in its status) is left alone
+  const atmos = typeof state.atmos === "string" && state.atmos !== "unknown" ? state.atmos : null;
+  if (ATMOS && atmos && !atmosSet.done) {
+    if (atmos === ATMOS) atmosSet.done = true;
+    else if (mayTry(atmosSet)) send(atmosSet, `/atmos?mode=${ATMOS}`);
   }
   // the crossfade as it is about to be: what was just set, else the engine's
   const fadeOn = CROSSFADE && crossfadeApplied ? CROSSFADE.on : xf?.on === true;

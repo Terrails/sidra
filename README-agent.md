@@ -44,8 +44,9 @@ music.apple.com, exactly as in upstream Sidra. Everything else in this repositor
   A skip to the next song is a `/next`, not a `/play`; when nothing is queued behind that song yet
   (a skip within about 3 s of a track's start), the `/next` takes the song after it along too. Only one song is queued when MusicKit's list does not
   show the one after it (end of the queue, repeat-all wrap) or it is the same song again, or when
-  the next song is short. Songs of the same album are, by the engine's code, not crossfaded (not
-  measured); they go on gaplessly.
+  the next song is short. Songs of the same album are crossfaded too (measured, consecutive or not).
+  Songs that have a Dolby Atmos version are not crossfaded out of unless `AM_WEBUI_ATMOS=off`: the
+  engine plays them on its spatial player, which never crossfades.
 - **Quality button** (AAC / Lossless / Hi-Res) in the player bar. It sets the floor the engine
   asks for (`POST /quality`), and its colour compares what is playing with that floor
   (AAC < Lossless < Hi-Res; Dolby Atmos, spatial and surround count as AAC): green when the
@@ -184,6 +185,7 @@ Sidra's own settings (environment variables of the Sidra process):
 | `AM_WEBUI_DESKTOP_ID` | `sidra-wine-engine` (set by `run-with-agent.sh`; without the script Sidra's own ID) | desktop entry name, Wayland app_id, MPRIS and notification identity |
 | `AM_WEBUI_KEEP_SERVICE` | unset | any value (= `--keep-service`): on quit only stop playback, keep the service running |
 | `AM_WEBUI_SEAMLESS` | on | `0`: no seamless transitions, every queue item is loaded on its own and the engine paused at its end (above). On, while the engine's crossfade is on: also turns the engine's own autoplay off, once per connection (MusicKit's autoplay fills the queue; an engine that crossfades would fade into its own pick before Sidra can pause it). If Sidra turned it off, it turns it back on at quit (after `/stop`, before `/quit`; also with `AM_WEBUI_KEEP_SERVICE`; best effort within the 3 s quit budget, two thirds of it for `/stop` and `/autoplay`); autoplay that was off already is left off. Sidra notes in its config that it turned it off, so after a crash or a failed restore the next start turns it back on (or, if that start keeps it off, restores it at its quit). The note is kept until a status shows autoplay on: an engine that has played nothing yet answers `/autoplay` with 202 `pending` and takes the setting once something plays. A failed `/crossfade` or `/autoplay` is retried 5 s apart, three attempts per connection. A slow `/status` (a long `/enqueue` holds the engine) keeps the connection for up to 60 s. After a lost connection (nothing listens on the port) the songs queued in the engine are forgotten, not dequeued: their queue item IDs belonged to the old process |
+| `AM_WEBUI_ATMOS` | unset (the engine's setting) | `auto`, `on` or `off`: the engine's Dolby Atmos setting (`POST /atmos`, which keeps it), set like `AM_WEBUI_CROSSFADE`. With `auto` (the app's default) or `on`, songs that have an Atmos version play on the engine's spatial player even at AAC, and are never crossfaded out of; `off` lets them crossfade. Anything else is logged and ignored |
 | `AM_WEBUI_CROSSFADE` | unset (the engine's setting) | `0`: crossfade off; `1` to `12`: crossfade on, that many seconds. Set in the engine (`POST /crossfade`, which keeps it) once its playback settings exist, at start-up and whenever the service comes back; anything else is logged and ignored. Only between songs that go on seamlessly, and only with the quality set to AAC (above) |
 | `AM_WEBUI_LIBRARY_SHUFFLE` | on | `0`: no Shuffle button on Library > Songs |
 | `AM_WEBUI_MIXED_QUEUE` | off | any value: play lists that mix songs and music videos (above) |
