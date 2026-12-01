@@ -10,7 +10,8 @@
 #            without /play or /pause (with AAC and crossfade the /play takes the second song
 #            along, next=, instead of an /enqueue); a skip while the second is queued moves the engine on into
 #            it with /next (no /play or /dequeue); a mock without the queue API (POST /mock/seamless?on=0)
-#            gets the old pause at the end and /play
+#            gets the old pause at the end and /play; the engine's shuffle and repeat are turned off at
+#            start-up (the mock starts with them on) and the status is long-polled
 #   modes    MusicKit's repeat-all (the last song wraps to the first) and shuffle (three songs, two
 #            changes in MusicKit's order): hand-overs without /play or /pause (test/agent-smoke-modes.js)
 #   noid     a second Sidra and mock (MOCK_ENQUEUE_NO_ID=1: /enqueue answers queueItemId "" but queues
@@ -94,7 +95,8 @@ done
 mkdir -p "$TMP/prefix/drive_c/users/x/AppData/Local/AppleMusicWrapper"
 printf mocktoken > "$TMP/prefix/drive_c/users/x/AppData/Local/AppleMusicWrapper/token"
 # MOCK_AUTOPLAY=1: with crossfade on, Sidra must turn the engine's autoplay off (seamless phase)
-MOCK_AUTOPLAY=1 node "$MOCK_JS" "$PORT" > "$TMP/mock.log" 2>&1 &
+# MOCK_SHUFFLE/MOCK_REPEAT: Sidra must turn the engine's own shuffle and repeat off
+MOCK_AUTOPLAY=1 MOCK_SHUFFLE=tracks MOCK_REPEAT=all node "$MOCK_JS" "$PORT" > "$TMP/mock.log" 2>&1 &
 MOCK=$!
 MOCK2=
 sleep 0.5
@@ -210,6 +212,11 @@ check_seamless() {
     if grep -q "POST /crossfade?on=1&s=6" "$TMP/mock.log" && grep -q "POST /autoplay?on=0" "$TMP/mock.log"; then
         echo "  seamless: crossfade set from AM_WEBUI_CROSSFADE, the engine's autoplay turned off"
     else echo "  seamless: FAILED, no POST /crossfade?on=1&s=6 or /autoplay?on=0 at start-up"; FAIL=1; fi
+    if grep -q "POST /shuffle?mode=off" "$TMP/mock.log" && grep -q "POST /repeat?mode=off" "$TMP/mock.log"; then
+        echo "  seamless: the engine's shuffle and repeat turned off"
+    else echo "  seamless: FAILED, no POST /shuffle?mode=off or /repeat?mode=off at start-up"; FAIL=1; fi
+    if grep -q "status long-poll in use" "$TMP/mock.log"; then echo "  seamless: status long-poll in use"
+    else echo "  seamless: FAILED, the mock saw no status long-poll"; FAIL=1; fi
     check_seam "$1" end crossfade 'item=second state=2' 'left=[01]\.' '+POST /enqueue?.*song='"$SONG2" '+crossfade on, no effect) into' '-POST /play' '-POST /pause'
     # AAC: the /play takes the second song along (next=), the service queues it, no /enqueue
     mock_post "/quality?q=aac"; sleep 1

@@ -169,6 +169,7 @@ export function onDocumentReplaced(): void {
  * before Sidra can pause it). Each is sent once per connection; a failed request (error or
  * non-2xx) is repeated up to RETRY_MAX times in all, RETRY_MS apart, not on every poll.
  * A service without these settings (no crossfade / autoplay in its status) is left alone.
+ * The engine's own shuffle and repeat are turned off when on (see modeOff()).
  */
 const RETRY_MS = 5000;
 const RETRY_MAX = 3;
@@ -182,6 +183,8 @@ const newSetting = (): Setting => ({ done: false, busy: false, tries: 0, next: 0
 let crossfadeSet = newSetting();
 let autoplaySet = newSetting();
 let atmosSet = newSetting();
+let shuffleSet = newSetting();
+let repeatSet = newSetting();
 /** Whether the crossfade request changed the engine (else the status tells). */
 let crossfadeApplied = false;
 /** Counts connections, so an answer to a request of a lost one is ignored. */
@@ -204,6 +207,8 @@ function resetConfigured(): void {
   crossfadeSet = newSetting();
   autoplaySet = newSetting();
   atmosSet = newSetting();
+  shuffleSet = newSetting();
+  repeatSet = newSetting();
   crossfadeApplied = false;
 }
 
@@ -235,6 +240,18 @@ function send(s: Setting, p: string, onDone?: () => void): void {
 const mayTry = (s: Setting): boolean =>
   !s.done && !s.busy && s.tries < RETRY_MAX && Date.now() >= s.next;
 
+/**
+ * MusicKit does shuffle and repeat in the page; the engine's own would reorder or loop the
+ * items Sidra queues. A value that is not on (off, forceoff) is done; a service without the
+ * field, or one that does not know the mode yet ("unknown": no player state), is left alone
+ * until a later status says.
+ */
+function modeOff(s: Setting, value: unknown, on: readonly string[], p: string): void {
+  if (typeof value !== "string" || value === "unknown" || s.done) return;
+  if (!on.includes(value)) s.done = true;
+  else if (mayTry(s)) send(s, p);
+}
+
 export function configure(state: Record<string, unknown>): void {
   if (state.engine !== "ready" || state.ready !== true) {
     resetConfigured();
@@ -261,6 +278,8 @@ export function configure(state: Record<string, unknown>): void {
     if (atmos === ATMOS) atmosSet.done = true;
     else if (mayTry(atmosSet)) send(atmosSet, `/atmos?mode=${ATMOS}`);
   }
+  modeOff(shuffleSet, state.shuffle, ["tracks", "albums"], "/shuffle?mode=off");
+  modeOff(repeatSet, state.repeat, ["all", "one"], "/repeat?mode=off");
   // the crossfade as it is about to be: what was just set, else the engine's
   const fadeOn = CROSSFADE && crossfadeApplied ? CROSSFADE.on : xf?.on === true;
   if (
@@ -309,15 +328,30 @@ function logTransition(state: Record<string, unknown>): void {
 const HUNG_MS = 60_000;
 let slowSince: number | null = null;
 
+/**
+ * A status request waits up to this long for a change when the service has a rev (long-poll).
+ * The page counts statuses (media.js patience for _miss/_stopped), and a long-poll is answered
+ * as soon as rev moves, so statuses may come faster than every POLL_MS if the position changes
+ * finely (not measured on the real engine); the patience would then shrink accordingly.
+ */
+const LONG_POLL_MS = POLL_MS;
+
 export async function poll(): Promise<void> {
   if (polling || quitting) return;
   polling = true;
   let state: Record<string, unknown> = { engine: "starting" };
   let held = false;
+  let followUp = false;
   try {
-    const reply = await request("GET", "/status", 15_000);
-    if (reply.status === 200 && reply.json)
+    const path =
+      typeof lastStatus.rev === "number" && lastStatus.engine === "ready"
+        ? `/status?wait=${LONG_POLL_MS}&rev=${lastStatus.rev}`
+        : "/status";
+    const reply = await request("GET", path, 15_000);
+    if (reply.status === 200 && reply.json) {
       state = { engine: "ready", ...reply.json };
+      followUp = typeof state.rev === "number";
+    }
   } catch (err: unknown) {
     // No service to start, or its start failed: the page shows why (the badge next to
     // the quality button).
@@ -338,6 +372,8 @@ export async function poll(): Promise<void> {
   }
   polling = false;
   if (quitting || held) return;
+  // the next long-poll follows at once; the interval stays the fallback
+  if (followUp) setTimeout(() => void poll(), 20);
   slowSince = null;
   lastStatus = state;
   if (loading && state.playing === true) {

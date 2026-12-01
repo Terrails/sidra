@@ -151,6 +151,50 @@ describe("configure", () => {
     expect(posts()).toEqual(["/atmos?mode=off"]);
   });
 
+  it("turns the engine's shuffle and repeat off once, and again after a lost connection", async () => {
+    const { configure } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    const on = { shuffle: "tracks", repeat: "one" };
+    configure(status(on));
+    await flush();
+    configure(status(on)); // status not updated yet
+    await flush();
+    expect(posts()).toEqual(["/shuffle?mode=off", "/repeat?mode=off"]);
+    configure({ engine: "starting" });
+    configure(status({ shuffle: "albums", repeat: "all" }));
+    await flush();
+    expect(posts()).toHaveLength(4);
+    expect(posts().slice(2)).toEqual(["/shuffle?mode=off", "/repeat?mode=off"]);
+  });
+
+  it("leaves shuffle and repeat alone when off, forced off or missing", async () => {
+    const { configure } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    configure(status({ shuffle: "off", repeat: "off" }));
+    configure(status({ shuffle: "forceoff", repeat: "off" }));
+    configure(status());
+    await flush();
+    expect(posts()).toEqual([]);
+  });
+
+  it("waits while the modes are unknown, then turns them off", async () => {
+    const { configure } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    configure(status({ shuffle: "unknown", repeat: "unknown" }));
+    await flush();
+    expect(posts()).toEqual([]);
+    configure(status({ shuffle: "tracks", repeat: "all" }));
+    await flush();
+    expect(posts()).toEqual(["/shuffle?mode=off", "/repeat?mode=off"]);
+  });
+
+  it("retries shuffle off a bounded number of times", async () => {
+    requestMock.mockImplementation(() => Promise.reject(new Error("boom")));
+    const { configure } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    for (let i = 0; i < 80; i++) {
+      configure(status({ shuffle: "tracks" }));
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(posts()).toEqual(Array(3).fill("/shuffle?mode=off"));
+  });
+
   it("leaves a service without these settings alone", async () => {
     const { configure } = await load({ AM_WEBUI_CROSSFADE: "5" });
     configure({ engine: "ready", ready: true });
@@ -319,6 +363,40 @@ describe("poll", () => {
     await poll();
     await flush();
     expect(posts()).toEqual(["/crossfade?on=1&s=5"]);
+  });
+});
+
+describe("long-poll", () => {
+  const gets = (): string[] =>
+    requestMock.mock.calls.filter((c) => c[0] === "GET").map((c) => c[1] as string);
+  const reply = (over: Record<string, unknown>) => () => ok(200, { ready: true, ...over });
+
+  it("asks plainly first and without a rev, long-polls with one, plain again once refused", async () => {
+    const { poll } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    requestMock.mockImplementationOnce(reply({}));
+    await poll();
+    requestMock.mockImplementationOnce(reply({ rev: 7 }));
+    await poll();
+    requestMock.mockImplementationOnce(refused); // the follow-up after 20 ms
+    await vi.advanceTimersByTimeAsync(20);
+    requestMock.mockImplementationOnce(reply({}));
+    await poll();
+    expect(gets()).toEqual(["/status", "/status", "/status?wait=250&rev=7", "/status"]);
+  });
+
+  it("starts the next poll 20 ms after an answer with a rev, not after one without", async () => {
+    const { poll } = await load({ AM_WEBUI_SEAMLESS: "0" });
+    requestMock.mockImplementationOnce(reply({}));
+    await poll();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(gets()).toHaveLength(1);
+    requestMock.mockImplementationOnce(reply({ rev: 1 }));
+    await poll();
+    await vi.advanceTimersByTimeAsync(19);
+    expect(gets()).toHaveLength(2);
+    requestMock.mockImplementationOnce(refused);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(gets()).toEqual(["/status", "/status", "/status?wait=250&rev=1"]);
   });
 });
 

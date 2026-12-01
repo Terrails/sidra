@@ -226,7 +226,13 @@ everything it normally does; only the last step, turning a queue item into sound
 The page only gets a narrow bridge (`window.amAgent` in `src/preload.ts`, top frame of
 music.apple.com only): commands are validated in the main process (`src/agent/commands.ts`), and
 the service's API token stays in the main process. The main process polls the service's status
-every 250 ms and forwards it to the page.
+every 250 ms and forwards it to the page. A service whose status has a `rev` is long-polled
+instead (`GET /status?wait=250&rev=<rev>`): a change arrives within about 100 ms, the next request
+follows 20 ms after an answer, and the wait never exceeds the poll interval (the page counts
+statuses). Without a `rev` (an older service) the plain 250 ms poll stays. At start-up the
+engine's own shuffle and repeat are turned off when on (`/shuffle?mode=off`, `/repeat?mode=off`,
+once per connection): MusicKit does both in the page, and the engine's would reorder or loop the
+items Sidra queues.
 
 Each queue item is one `/play` request for that song alone; MusicKit keeps the queue. The end of
 a track is predicted from the status: `ended` fires 200 ms early and the engine is paused, so the
@@ -284,8 +290,8 @@ that; not if another song was picked meanwhile.
 ## Testing with the mock
 
 `test/agent-smoke.sh` (or `npm run test:agent`) runs this branch silently against the agent's mock
-service (`$AM_AGENT_DIR/test/mock-daemon.mjs`: the same API with a clock instead of audio; no
-Wine, no sound, no sign-in). It uses temporary profiles and a temporary `XDG_DATA_HOME`, so it
+service (`$AM_AGENT_DIR/test/mock-daemon.mjs`: the same API with a clock instead of audio, including the status long-poll and
+shuffle/repeat (`MOCK_SHUFFLE`, `MOCK_REPEAT`); no Wine, no sound, no sign-in). It uses temporary profiles and a temporary `XDG_DATA_HOME`, so it
 does not touch a running service, your Sidra profiles or your desktop entries.
 
 ```sh
