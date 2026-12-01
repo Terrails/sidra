@@ -187,6 +187,9 @@ let shuffleSet = newSetting();
 let repeatSet = newSetting();
 /** Whether the crossfade request changed the engine (else the status tells). */
 let crossfadeApplied = false;
+/** The /crossfade request in flight: a play or next waits for it (CROSSFADE_HOLD_MS). */
+let crossfadePending: Promise<void> | null = null;
+const CROSSFADE_HOLD_MS = 2000;
 /** Counts connections, so an answer to a request of a lost one is ignored. */
 let connection = 0;
 /** Sidra turned the engine's autoplay off: stopEngine() turns it back on. */
@@ -210,17 +213,18 @@ function resetConfigured(): void {
   shuffleSet = newSetting();
   repeatSet = newSetting();
   crossfadeApplied = false;
+  crossfadePending = null;
 }
 
 /** No more attempts to make (done, or given up). */
 const settled = (s: Setting): boolean => s.done || (s.tries >= RETRY_MAX && !s.busy);
 
-function send(s: Setting, p: string, onDone?: () => void): void {
+function send(s: Setting, p: string, onDone?: () => void): Promise<void> {
   const conn = connection;
   s.busy = true;
   s.tries += 1;
   s.next = Date.now() + RETRY_MS;
-  request("POST", p, 10_000)
+  return request("POST", p, 10_000)
     .then((reply) => {
       const ok = reply.status >= 200 && reply.status < 300;
       agentLog[ok ? "info" : "warn"](`POST ${p} -> HTTP ${reply.status} (attempt ${s.tries})`);
@@ -249,7 +253,7 @@ const mayTry = (s: Setting): boolean =>
 function modeOff(s: Setting, value: unknown, on: readonly string[], p: string): void {
   if (typeof value !== "string" || value === "unknown" || s.done) return;
   if (!on.includes(value)) s.done = true;
-  else if (mayTry(s)) send(s, p);
+  else if (mayTry(s)) void send(s, p);
 }
 
 export function configure(state: Record<string, unknown>): void {
@@ -265,18 +269,22 @@ export function configure(state: Record<string, unknown>): void {
       (CROSSFADE.seconds === null || xf.seconds === CROSSFADE.seconds)
     )
       crossfadeSet.done = true;
-    else if (mayTry(crossfadeSet))
-      send(
+    else if (mayTry(crossfadeSet)) {
+      const sent: Promise<void> = send(
         crossfadeSet,
         `/crossfade?on=${CROSSFADE.on ? 1 : 0}${CROSSFADE.seconds !== null ? `&s=${CROSSFADE.seconds}` : ""}`,
         () => (crossfadeApplied = true),
-      );
+      ).finally(() => {
+        if (crossfadePending === sent) crossfadePending = null;
+      });
+      crossfadePending = sent;
+    }
   }
   // a service without the setting (no atmos in its status) is left alone
   const atmos = typeof state.atmos === "string" && state.atmos !== "unknown" ? state.atmos : null;
   if (ATMOS && atmos && !atmosSet.done) {
     if (atmos === ATMOS) atmosSet.done = true;
-    else if (mayTry(atmosSet)) send(atmosSet, `/atmos?mode=${ATMOS}`);
+    else if (mayTry(atmosSet)) void send(atmosSet, `/atmos?mode=${ATMOS}`);
   }
   modeOff(shuffleSet, state.shuffle, ["tracks", "albums"], "/shuffle?mode=off");
   modeOff(repeatSet, state.repeat, ["all", "one"], "/repeat?mode=off");
@@ -292,15 +300,25 @@ export function configure(state: Record<string, unknown>): void {
   if (SEAMLESS && fadeOn) {
     if (state.autoplay && mayTry(autoplaySet)) {
       markAutoplayOff(true); // from the request on: it may have arrived even if its answer did not
-      send(autoplaySet, "/autoplay?on=0");
+      void send(autoplaySet, "/autoplay?on=0");
     } else if (!state.autoplay && autoplayMarked) autoplayOff = true; // off since a crash: quit restores it
   } else if (autoplayMarked) {
     // a run that crashed turned it off, and this one does not want it off
     // cleared by a status that shows it on: a service that has played nothing yet answers 202
     // (pending) and takes the setting once something plays
     if (state.autoplay) markAutoplayOff(false);
-    else if (mayTry(autoplaySet)) send(autoplaySet, "/autoplay?on=1");
+    else if (mayTry(autoplaySet)) void send(autoplaySet, "/autoplay?on=1");
   }
+}
+
+/**
+ * The status for the page: while the crossfade is being set, the page sees the value that is
+ * coming, so its first play after a restart already queues the next song (next=) for it.
+ */
+function pageStatus(state: Record<string, unknown>): Record<string, unknown> {
+  if (!CROSSFADE || !crossfadeSet.busy || crossfadeSet.done) return state;
+  const xf = state.crossfade as { seconds?: unknown } | undefined;
+  return { ...state, crossfade: { on: CROSSFADE.on, seconds: CROSSFADE.seconds ?? xf?.seconds } };
 }
 
 /** The engine's state in a log line: engine, playing/paused/stopped, song, queue item, position. */
@@ -383,7 +401,7 @@ export async function poll(): Promise<void> {
   logTransition(state);
   checkAbandoned(state);
   configure(state);
-  liveWebContents(getWindow())?.send("agent:status", state);
+  liveWebContents(getWindow())?.send("agent:status", pageStatus(state));
 }
 
 /** An API path for the log: song IDs and plain values, without album or storefront. */
@@ -410,6 +428,9 @@ async function playerCommand(
   const fields =
     arg && typeof arg === "object" ? (arg as Record<string, unknown>) : {};
   const p = await commandPath(cmd, fields);
+  // the engine decides the crossfade of a song when it starts it: the new setting goes first
+  if ((cmd === "play" || cmd === "next") && crossfadePending)
+    await Promise.race([crossfadePending, new Promise((r) => setTimeout(r, CROSSFADE_HOLD_MS))]);
   const start = Date.now();
   let reply: Awaited<ReturnType<typeof request>>;
   try {

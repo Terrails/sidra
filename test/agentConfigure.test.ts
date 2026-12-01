@@ -626,13 +626,13 @@ describe("stopEngine", () => {
 });
 
 /** initAgent() with a stand-in window; cmd() sends a page command as the page would. */
-async function withAgent(env: Record<string, string> = {}) {
+async function withAgent(env: Record<string, string> = {}, onStatus?: (s: Record<string, unknown>) => void) {
   electron.ipcMain.handle.mockClear();
   electron.powerMonitor.reset(); // the listeners of earlier tests' initAgent()
   const m = await load(env);
   const contents = {
     isDestroyed: () => false,
-    send: () => {},
+    send: (_c: string, s: Record<string, unknown>) => onStatus?.(s),
     mainFrame: { url: "https://music.apple.com/us/new" },
   };
   m.initAgent((() => ({ isDestroyed: () => false, webContents: contents })) as never);
@@ -746,5 +746,68 @@ describe("logs", () => {
       if (e === "will-quit") f();
     expect(electron.powerMonitor.removeListener).toHaveBeenCalledWith("suspend", expect.any(Function));
     expect(electron.powerMonitor.removeListener).toHaveBeenCalledWith("resume", expect.any(Function));
+  });
+});
+
+describe("crossfade before the first play", () => {
+  const play = { song: "1", album: "2", storefront: "gb" };
+  const ready = status({ crossfade: { on: false, seconds: 6 } });
+
+  /** An agent whose /crossfade answer is held; poll() takes the ready status. */
+  async function held() {
+    const sent: Array<Record<string, unknown>> = [];
+    let answer!: (r: unknown) => void;
+    requestMock.mockImplementation((method: string, p: string) =>
+      method === "POST" && p.startsWith("/crossfade")
+        ? new Promise((r) => (answer = r))
+        : p.startsWith("/status")
+          ? ok(200, ready)
+          : ok(),
+    );
+    const m = await withAgent({ AM_WEBUI_CROSSFADE: "8" }, (s) => sent.push(s));
+    await vi.advanceTimersByTimeAsync(250);
+    return { ...m, sent, answer: (r: unknown) => answer(r) };
+  }
+  const order = () => posts().map((p) => p.split("?")[0]).filter((p) => p !== "/autoplay");
+
+  it("tells the page the crossfade that is being set, and the engine's value after", async () => {
+    const { sent, answer } = await held();
+    expect(sent.at(-1)?.crossfade).toEqual({ on: true, seconds: 8 });
+    answer({ status: 400, json: null });
+    await flush();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(sent.at(-1)?.crossfade).toEqual({ on: false, seconds: 6 });
+  });
+
+  it("holds a play until /crossfade is answered", async () => {
+    const { cmd, answer } = await held();
+    const done = vi.fn();
+    void cmd("play", play).then(done);
+    await flush();
+    expect(order()).toEqual(["/crossfade"]);
+    answer({ status: 200, json: { ok: true } });
+    await flush();
+    expect(order()).toEqual(["/crossfade", "/play"]);
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("stops waiting after 2 s", async () => {
+    const { cmd } = await held();
+    void cmd("play", play);
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(order()).toEqual(["/crossfade"]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(order()).toEqual(["/crossfade", "/play"]);
+  });
+
+  it("does not wait, or change the status, when the crossfade already matches", async () => {
+    requestMock.mockImplementation((_m: string, p: string) =>
+      p.startsWith("/status") ? ok(200, status()) : ok(),
+    );
+    const m = await withAgent({ AM_WEBUI_CROSSFADE: "6" });
+    await vi.advanceTimersByTimeAsync(250);
+    void m.cmd("play", play);
+    await flush();
+    expect(order()).toEqual(["/play"]);
   });
 });
