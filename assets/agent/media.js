@@ -7,6 +7,9 @@
 // a /play refused because the engine was (re)starting is sent once more when it is ready, at most
 // this long after (chosen: a cold start of the service with sign-in checks)
 const START_WAIT_MS = 90000;
+// a /play the engine answered with started:false (the app skipped the song, a failed FairPlay lease)
+// is sent once more if the song is not playing after this long (chosen: lease failures came back to back on the real engine)
+const LEASE_RETRY_MS = 1000;
 
 class AgentMedia extends EventTarget {
   constructor() {
@@ -187,7 +190,21 @@ class AgentMedia extends EventTarget {
         retry = false;
         r = (await this._replay(job, gen)) || r;
       }
+      // started:false: the engine did not play the song; one more /play per play(), then an error
+      let again = true;
+      const more = async () => {
+        if (!again || !r.ok || r.started !== false) return;
+        again = false;
+        r = await this._again(job, gen, r);
+      };
+      const unstarted = () => {
+        if (gen !== this._gen || !r.ok || r.started !== false) return;
+        send('pause', undefined, undefined, true);    // the wrong song is paused already; this keeps it so
+        throw this._fail('The player engine skipped this track.');
+      };
+      await more();
       if (gen !== this._gen) throw aborted();
+      unstarted();
       if (!r.ok) throw this._fail(r.error || 'The player engine could not start this track.');
       const lost0 = lost;
       const on = (x) => !!(x && x.playing && matches(x, job));
@@ -199,6 +216,9 @@ class AgentMedia extends EventTarget {
       if (gone || (s && !on(s))) {
         r = (await this._replay(job, gen, s || undefined)) || { ok: false, error: 'The player engine did not come back.' };
         if (gen !== this._gen) throw aborted();
+        await more();
+        if (gen !== this._gen) throw aborted();
+        unstarted();
         if (!r.ok) throw this._fail(r.error || 'The player engine could not start this track.');
         s = await waitStatus(on, 15000);
         if (gen !== this._gen) throw aborted();
@@ -242,6 +262,19 @@ class AgentMedia extends EventTarget {
     if (!s) s = await waitStatus((x) => !!x.ready, START_WAIT_MS);   // a later status: the last one may predate the restart
     if (!s || gen !== this._gen) return null;
     seamDrop('retry');
+    return this._play(job, gen, seamWith(job));
+  }
+
+  // the answer r of a /play said started:false: once more unless the song plays within LEASE_RETRY_MS
+  // (the engine does not retry after it answered); r itself if the item was replaced meanwhile
+  async _again(job, gen, r) {
+    if (!r.ok || r.started !== false || gen !== this._gen) return r;
+    // not a lease skip, just late (the engine also answers started:false after a timeout): no second /play
+    const s = await waitStatus((x) => !!(x && x.playing && matches(x, job)), LEASE_RETRY_MS);
+    if (gen !== this._gen) return r;
+    if (s) return { ...r, started: true };
+    log('engine did not start the song (started:false): once more', job);
+    seamDrop('not started');
     return this._play(job, gen, seamWith(job));
   }
 
@@ -306,6 +339,29 @@ class AgentMedia extends EventTarget {
     this._fire('ended');
   }
 
+  // the engine no longer has the track: the item is played again from its position by the next
+  // play() (the one in progress is not touched)
+  _unload(why) {
+    this._pos = this.currentTime;                   // before _loaded is false: the getter freezes then
+    this._loaded = false;
+    this._miss = 0;
+    clearTimeout(this._endTimer);
+    this._endTimer = 0;
+    this._job.startMs = Math.round(this._pos * 1000);
+    log(why, this._job);
+  }
+
+  // a /dequeue (seamless.js) deleted the engine's current item and so stopped it: near the end
+  // that is the end of the item, else it is played again from where it was (on resume, if paused)
+  _raced(gen) {
+    if (gen !== this._gen || !this._loaded || this._pending || sent.some((c) => c.name === 'play' || c.name === 'next')) return;
+    if (this._paused) { this._unload('dequeue raced while paused: played again on resume'); return; }
+    const left = (this._dur - this.currentTime) * 1000;
+    if (Number.isFinite(left) && left <= seamFade(status) + SEAM_SETTLE_MS) { this._finish('dequeue raced'); return; }
+    this._unload('dequeue raced: played again from here');
+    this.play().catch(() => {});
+  }
+
   _onStatus(s) {
     if (typeof s.volume === 'number' && !this._volKnown) {   // the service's volume wins at start-up
       this._volKnown = true;
@@ -335,12 +391,7 @@ class AgentMedia extends EventTarget {
       // paused when the service was lost (a restart): the new one knows nothing of the track, and
       // MusicKit must not go on to the next song by itself; a resume plays it again from here
       if (this._paused && lost !== this._lostAt) {
-        if (s.ready) {
-          this._loaded = false;
-          this._miss = 0;
-          job.startMs = Math.round(this._pos * 1000);
-          log('paused across a service restart: played again on resume', job);
-        }
+        if (s.ready) this._unload('paused across a service restart: played again on resume');
         return;
       }
       // One player is assumed, so the engine leaving our track means it went on by itself

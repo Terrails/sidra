@@ -1,6 +1,7 @@
 // Runs in the page over CDP (test/agent-smoke.sh): two consecutive engine songs, the first sought
 // to 23 s before its end (inside the enqueue window of seamless.js, also with 6 s crossfade), then either played to its end (__MODE__ "end") or
-// skipped once the second is queued in the engine (__MODE__ "skip"). Reports when MusicKit moved
+// skipped once the second is queued in the engine (__MODE__ "skip"), or dropped from the engine's queue at a /dequeue the mock
+// loses (__MODE__ "race": the engine stops, Sidra plays the first again from its position, then the move on). Reports when MusicKit moved
 // on: "left" is how many seconds of the first song were still to go (0 to 1: the engine switches
 // at the end, also with crossfade on, and shows its position in steps of about a second). __SONG1__ and __SONG2__ are replaced by agent-smoke.sh.
 (async () => {
@@ -17,6 +18,12 @@
   if ('__MODE__' === 'skip') {
     await sleep(5000);                                 // queued in the engine, still inside the window
     await mk.skipToNextItem();
+  }
+  if ('__MODE__' === 'race') {                         // the mock loses the /dequeue race: the engine stops, Sidra plays S1 again from here
+    await sleep(5000);                                 // queued in the engine
+    mk.repeatMode = 1;                                 // no next item any more: S2 is dequeued
+    await sleep(3000);
+    mk.repeatMode = 0;
   }
   let last = 0;
   const t0 = Date.now();

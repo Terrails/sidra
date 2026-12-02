@@ -30,6 +30,7 @@ interface Page {
   seam: { q: { song: string; qid?: string }[]; handoff: unknown; stale: unknown[]; off: boolean; noEnd: boolean; bad: string | null };
   jobFor(item: Item): Job;
   setMk(mk: unknown): void;
+  seamReset(why: string): void;
 }
 type Reply = Record<string, unknown>;
 type Status = Record<string, unknown>;
@@ -60,7 +61,7 @@ function load(seamless = true): void {
   const run = new Function(
     "cfg", "bridge", "window", "localStorage", "performance",
     "qualityEnsure", "qualityRender", "quality", "shuffleEnsure",
-    `${code}\n;return { media, seam, jobFor, setMk: (m) => { mk = m; } };`,
+    `${code}\n;return { media, seam, seamReset, jobFor, setMk: (m) => { mk = m; } };`,
   ) as (...a: unknown[]) => Page;
   page = run(cfg, bridge, {}, {}, { now: () => Date.now() }, () => {}, () => {}, { want: null }, () => {});
   page.setMk(mk);
@@ -1187,5 +1188,106 @@ describe("commands during an /enqueue", () => {
     await push(status(A, 199.8, { ...fast, playing: false, paused: true, upNext: upNext(B) }));
     expect(names()).toEqual(["play", "enqueue", "pause", "dequeue"]);
     expect(cmds[3]).toEqual(["dequeue", { id: "9102" }]);
+  });
+});
+
+describe("a /dequeue that raced (the engine stopped)", () => {
+  const raced = (): Reply => ({ ok: true, removed: 1, raced: true, queueItemId: "" });
+  const playsOf = (): unknown[] => cmds.filter(([n]) => n === "play").map(([, a]) => a.song);
+
+  /** A is playing and B is queued; then MusicKit's next item changes, so B is taken out at posS */
+  async function dequeueAt(posS: number): Promise<void> {
+    load();
+    await start(A);
+    await push(status(A, 181));
+    await push(status(A, 182, { upNext: upNext(B) }));
+    mk.queue.items = [A, C, B];
+    await push(status(A, posS, { upNext: upNext(B) }), 0);
+    await push(status(A, posS + 0.1, { upNext: upNext(B) }), 10);
+  }
+
+  it("ends the item once near its end, and MusicKit's next item is played", async () => {
+    replies.dequeue = raced;
+    await dequeueAt(199);
+    expect(cmds.filter(([n]) => n === "dequeue")).toEqual([["dequeue", { id: "9102" }]]);
+    expect(ended).toBe(1);
+    mk.queue.position = 1;
+    page.media.src = srcOf(C);
+    const p = page.media.play();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(playsOf()).toEqual(["101", "103"]);
+    await push(status(C, 0));
+    await p;
+    expect(ended).toBe(1);
+  });
+
+  it("plays the song again from its position when raced mid-track", async () => {
+    replies.dequeue = raced;
+    await dequeueAt(185);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(playsOf()).toEqual(["101", "101"]);
+    await push(status(A, 0));
+    expect(ended).toBe(0);
+    const seek = cmds.find(([n]) => n === "seek");
+    expect(Number(seek?.[1].ms)).toBeGreaterThan(185_000);
+    expect(Number(seek?.[1].ms)).toBeLessThan(188_000);
+  });
+
+  it("waits for the resume when raced while paused", async () => {
+    replies.dequeue = raced;
+    load();
+    await start(A);
+    await push(status(A, 181));
+    await push(status(A, 182, { upNext: upNext(B) }));
+    page.media.pause();
+    mk.queue.items = [A, C, B];
+    const paused = { playing: false, paused: true, upNext: upNext(B) };
+    await push(status(A, 185, paused), 0);
+    await push(status(A, 185, paused), 10);
+    expect(cmds.some(([n]) => n === "dequeue")).toBe(true);
+    expect(ended).toBe(0);
+    expect(playsOf()).toEqual(["101"]);
+    const p = page.media.play();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(playsOf()).toEqual(["101", "101"]);
+    await push(status(A, 0));
+    await p;
+    expect(Number(cmds.find(([n]) => n === "seek")?.[1].ms)).toBe(185_000);
+    expect(ended).toBe(0);
+  });
+
+  it("does nothing when the item was replaced, or another play() runs, before the answer", async () => {
+    let answer: (r: Reply) => void = () => {};
+    replies.dequeue = () => new Promise<Reply>((r) => { answer = r; }) as unknown as Reply;
+    await dequeueAt(185);
+    page.media.src = srcOf(C);
+    const p = page.media.play().catch(() => {});
+    await vi.advanceTimersByTimeAsync(10);
+    const before = cmds.length;
+    answer(raced());
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cmds.slice(before).map(([n, a]) => [n, a.song])).toEqual([["play", "103"]]);   // only MusicKit's own, queued behind the /dequeue
+    expect(ended).toBe(0);
+    await push(status(C, 0));
+    await p;
+  });
+
+  it("ignores the answer after seamReset()", async () => {
+    let answer: (r: Reply) => void = () => {};
+    replies.dequeue = () => new Promise<Reply>((r) => { answer = r; }) as unknown as Reply;
+    await dequeueAt(185);
+    page.seamReset("test");
+    answer(raced());
+    await vi.advanceTimersByTimeAsync(10);
+    expect(playsOf()).toEqual(["101"]);
+    expect(ended).toBe(0);
+  });
+
+  it("changes nothing for an answer that did not race", async () => {
+    replies.dequeue = () => ({ ok: true, removed: 1 });
+    await dequeueAt(185);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(playsOf()).toEqual(["101"]);
+    expect(ended).toBe(0);
   });
 });

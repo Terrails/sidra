@@ -287,6 +287,12 @@ answer `retry`), or whose track was lost to a restart
 before it showed, is sent once more as a fresh `/play` once the engine is ready, within 90 s of
 that; not if another song was picked meanwhile.
 
+A `/play` answered `started:false` (the app skipped the song after a failed FairPlay lease; the engine
+has already tried once itself) is sent once more if the song is not playing after 1 s; if that fails too, Sidra pauses the engine
+and shows an error. A `/dequeue` answered `raced:true` (the engine's current item was deleted, so it
+stopped) ends the item when it is near its end; otherwise the song is played again from its position
+(on resume, when paused).
+
 ## Testing with the mock
 
 `test/agent-smoke.sh` (or `npm run test:agent`) runs this branch silently against the agent's mock
@@ -307,7 +313,9 @@ without the queue API); MusicKit's repeat-all (the last song wraps to the first)
 songs, two changes in MusicKit's shuffled order) hand over without `/play` or `/pause`; with a mock
 whose `/enqueue` answers an empty `queueItemId` (`MOCK_ENQUEUE_NO_ID=1`) the hand-over and a skip
 still work without `/play` or `/dequeue`; a click while the service restarts (`POST /mock/restart`)
-plays once the service is ready, its `/play` sent a second time;
+plays once the service is ready, its `/play` sent a second time; a click whose `/play` the mock
+answers `started:false` (`/mock/lease-skip?n=2`) is sent once more and plays; a `/dequeue` the mock
+loses (`/mock/dequeue-race`) makes Sidra play the song again from its position before the usual move on;
 the "Engine not responding" badge shows and clears; a page reload pauses playback, also a track
 that is still loading; quitting Sidra sends `/stop`, `/autoplay?on=1` and `POST /quit`; without a service to start, the badge
 says "Engine not found" (no path in the page) and the reason is logged; with a stand-in `bin/amd`
@@ -318,7 +326,7 @@ phase as soon as that Sidra has exited. It needs network (music.apple.com and th
 lookup), `node`, `curl`, `timeout` (coreutils) and a Wayland or X11 session (the windows stay
 hidden; Electron's headless ozone platform does not lay out the player bar). `SMOKE_PORT`, `SMOKE_CDP_PORT`, `SMOKE_SONGS`, `SMOKE_SONG3` (a third song of
 the same album, for shuffle) and `SMOKE_ELECTRON_ARGS` are described at the top of the script; the
-no-ID and restart phases run a second Sidra and mock, on `SMOKE_PORT`+4 and DevTools port
+no-ID, restart and lease phases run a second Sidra and mock, on `SMOKE_PORT`+4 and DevTools port
 `SMOKE_CDP_PORT`+4, so a parallel run needs ports five apart. On failure the logs are kept and
 their directory is printed.
 

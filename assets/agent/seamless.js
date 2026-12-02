@@ -4,6 +4,7 @@
 //   seam, seamNext(), seamAfter(), seamStatus(), seamCheck(), seamHanded(), seamPassed(),
 //   seamReady(), seamDrop(), seamSource(), seamAdopt(), seamSkip(), seamWith(), seamWithDone(), seamAhead(),
 //   seamReset()
+// (seamStatus() also tells AgentMedia when a /dequeue raced: _raced())
 
 // ---- seamless transitions -----------------------------------------------------
 // Each queue item is its own /play, and AgentMedia pauses the engine just before the end, so
@@ -111,7 +112,8 @@ function seamAfter(job, n) {
 
 // a status, before AgentMedia looks at it: queue items that are out of date leave the engine's
 // queue, once no command is running (after a /play that replaced the current item; MusicKit may
-// call play() a moment after it set the new item, so that is waited for up to 2 s)
+// call play() a moment after it set the new item, so that is waited for up to 2 s). A /dequeue
+// that answers raced:true caught the engine's current item: it has stopped, AgentMedia deals with it
 function seamStatus(s, m) {
   if (seam.handoff && now() - seam.handoff.at > 30000) { seam.handoff = null; seamDrop('hand-over not taken'); }
   if (!seam.stale.length || busy || m._pending) return;
@@ -134,7 +136,9 @@ function seamStatus(s, m) {
     return;
   }
   log('seamless: dequeue', id);
-  send('dequeue', { id });
+  // the answer raced: the engine's current item was deleted, so it stopped (media.js _raced())
+  const gen = m._gen, epoch = seam.epoch;
+  send('dequeue', { id }).then((r) => { if (r.ok && r.raced === true && epoch === seam.epoch) m._raced(gen); });
 }
 
 // takes the entries from index `from` out of the engine's queue (the last first, so an entry

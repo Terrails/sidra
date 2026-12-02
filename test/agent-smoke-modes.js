@@ -5,7 +5,8 @@
 // how many seconds of the old song were still to go (0 to 1 with the mock, which switches at the end).
 // "restart" is a click while the service restarts (agent-smoke.sh has just POSTed /mock/restart): it
 // queues S1, S2, plays and reports how long S1 took to play (the service is not ready for about 6 s,
-// the hook sends the /play again once it is).
+// the hook sends the /play again once it is). "lease" is the same click with the mock failing two /play attempts
+// (agent-smoke.sh has POSTed /mock/lease-skip?n=2: started:false), which Sidra sends once more.
 // __SONG1__, __SONG2__ and __SONG3__ are replaced by agent-smoke.sh.
 (async () => {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -32,7 +33,7 @@
     return moved;
   };
   try {
-    if (MODE === 'restart') {
+    if (MODE === 'restart' || MODE === 'lease') {
       const t0 = Date.now();
       await mk.setQueue({ songs: [S1, S2] });
       await mk.play().catch(e => out.push('play err ' + e));

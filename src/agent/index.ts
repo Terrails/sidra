@@ -439,11 +439,14 @@ async function playerCommand(
     agentLog.warn(`POST ${logPath(p)} failed after ${Date.now() - start} ms: ${errorMessage(err)}`);
     throw err;
   }
+  const json = reply.json ?? { ok: false, error: `HTTP ${reply.status}` };
   agentLog[cmd === "volume" ? "debug" : "info"](
-    `POST ${logPath(p)} -> HTTP ${reply.status} (${Date.now() - start} ms)`,
+    `POST ${logPath(p)} -> HTTP ${reply.status} (${Date.now() - start} ms)` +
+      (json.started === false ? ", not started" : "") +
+      (json.retried === true ? ", retried by the engine" : "") +
+      (json.raced === true ? ", raced (the engine stopped)" : ""),
   );
   setTimeout(() => void poll(), 100);
-  const json = reply.json ?? { ok: false, error: `HTTP ${reply.status}` };
   return reply.status === 503 && RETRY_ERRORS.has(String(json.error))
     ? { ...json, ok: false, retry: true }
     : json;
@@ -508,7 +511,7 @@ export function initAgent(getMainWindow: () => BrowserWindow | null): void {
         const song = String((arg as { song?: unknown }).song);
         if (gen !== documentGen) {
           abandon(song); // its document is gone already
-        } else {
+        } else if (reply.started !== false) {
           loading = song;
           abandoned = null; // the new page plays: leave the engine to it
         }

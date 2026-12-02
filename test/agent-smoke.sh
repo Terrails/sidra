@@ -18,6 +18,8 @@
 #            the item): the hand-over and a skip still work, no /play, no /dequeue
 #   restart  the same Sidra: a click while the service restarts (POST /mock/restart, not ready for
 #            6 s) plays once the service is ready, the /play sent twice (503, then accepted)
+#   lease    the mock fails two /play attempts (started:false): Sidra sends the /play once more, which plays
+#   race     a /dequeue the mock loses (raced:true, the engine stops): Sidra plays the song again from its position
 #   badge    the "engine not responding" badge (the mock's POST /mock/hang) shows and clears
 #   reload   a page reload pauses playback, also a track that is still loading
 #   quit     quitting Sidra (SIGTERM) sends POST /quit to the service, after a /stop and the
@@ -225,6 +227,9 @@ check_seamless() {
     mock_post "/crossfade?on=0"; sleep 1   # Sidra learns of the new settings from its 250 ms status poll
     check_seam "$1" end gapless 'item=second state=2' 'left=[01]\.' '+POST /enqueue?.*song='"$SONG2" '+end, gapless into' '-POST /play' '-POST /pause'
     check_seam "$1" skip skip 'item=second state=2' '+POST /enqueue' '+POST /next' '-POST /play' '-POST /dequeue'
+    mock_post "/mock/dequeue-race?on=1"
+    check_seam "$1" race race 'item=second state=2' '+POST /dequeue' '+POST /play?.*song='"$SONG1"
+    mock_post "/mock/dequeue-race?on=0"
     mock_post "/mock/seamless?on=0"
     check_seam "$1" end fallback 'item=second state=2' '+POST /pause' '+POST /play?.*song='"$SONG2" '-POST /enqueue'
     mock_post "/mock/seamless?on=1"
@@ -253,6 +258,18 @@ check_restart() {
     nows=$(tail -n +$((mark + 1)) "$MLOG" | grep -c "now playing")
     if [ "$plays" = 2 ] && [ "$nows" = 1 ]; then echo "  restart: /play sent twice (503, then accepted), started once"
     else echo "  restart: FAILED, /play sent $plays times (expected 2), started $nows times (expected 1)"; FAIL=1; fi
+}
+
+# the mock fails two /play attempts (the engine's own retry and the first answer: started:false): Sidra
+# sends the /play once more, which plays
+check_lease() {
+    node "$T/cdp.mjs" "$1" -e 'MusicKit.getInstance().stop().then(() => 1)' > /dev/null; sleep 1
+    mock_post "/mock/lease-skip?n=2"
+    check_mode "$1" lease lease 'start: played item=first state=2' '+POST /play?.*song='"$SONG1" '+now playing'
+    mock_post "/mock/lease-skip?n=0"
+    plays=$(tail -n +$((mark + 1)) "$MLOG" | grep -c "POST /play?.*song=$SONG1")
+    if [ "$plays" = 2 ]; then echo "  lease: /play sent twice (started:false, then played)"
+    else echo "  lease: FAILED, /play sent $plays times (expected 2)"; FAIL=1; fi
 }
 
 # the page on DevTools port $1 shows a hung engine (expression $2 true) and clears it again
@@ -317,6 +334,7 @@ if kill -0 "$MOCK2" 2>/dev/null; then
     if wait_page "$CDP_NOID" "$HOOKED" 120 && wait_settled "$CDP_NOID" 60; then
         check_noid "$CDP_NOID"
         check_restart "$CDP_NOID"
+        check_lease "$CDP_NOID"
     else echo "  noid: FAILED, hook not attached (log: $TMP/noid.log)"; FAIL=1; tail -n 20 "$TMP/noid.log"; fi
     pkill -f "$TMP/noid-profile"
     MPORT=$PORT MLOG="$TMP/mock.log"

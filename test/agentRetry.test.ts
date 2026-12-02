@@ -224,3 +224,104 @@ describe("retrying a /play after an engine restart", () => {
     expect(cmds.some(([n, a]) => n === "seek" && Number(a.ms) >= 40_000)).toBe(true);
   });
 });
+
+describe("a /play the engine did not start (started:false)", () => {
+  const unstarted = (): Reply => ({ ok: true, started: false });
+  const pauses = (): number => cmds.filter(([n]) => n === "pause").length;
+
+  it("plays the song once more after a second and plays", async () => {
+    replies.play = [unstarted, () => ({ ok: true })];
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(plays()).toEqual(["101"]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(plays()).toEqual(["101", "101"]);
+    await push(status(A));
+    expect(await p).toBe("played");
+    expect(events).toEqual(["playing"]);
+  });
+
+  it("sends no second /play when the song plays within the second (a late start)", async () => {
+    replies.play = [unstarted];
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(300);
+    await push(status(A), 100);
+    await push(status(A), 300);
+    expect(await p).toBe("played");
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(plays()).toEqual(["101"]);
+    expect(events).toEqual(["playing"]);
+  });
+
+  it("pauses the engine and fails when the second /play does not start either", async () => {
+    replies.play = [unstarted, unstarted];
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await p).toBe("NotSupportedError");
+    expect(events).toEqual(["error"]);
+    expect(cmds.map(([n]) => n)).toEqual(["play", "play", "pause"]);
+    await push(status(null), 20_000);
+    expect(plays()).toEqual(["101", "101"]);
+  });
+
+  it("plays it once more, then pauses, when the user paused while /play ran", async () => {
+    replies.play = [unstarted];
+    const types: string[] = [];
+    page.media.addEventListener("pause", () => { types.push("pause"); });
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    page.media.pause();
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(plays()).toEqual(["101", "101"]);
+    await push(status(A));
+    expect(await p).toBe("played");
+    expect(pauses()).toBe(1);
+    expect(types).toContain("pause");
+    expect(events).toEqual([]);
+  });
+
+  it("sends nothing for the old song when the item was replaced during the wait", async () => {
+    replies.play = [unstarted];
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    const q = click(B);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(plays()).toEqual(["101", "102"]);
+    await push(status(B));
+    expect(await p).toBe("AbortError");
+    expect(await q).toBe("played");
+  });
+
+  it("sends three /play at most when a replay after a restart is not started either", async () => {
+    replies.play = [refused, unstarted, unstarted];
+    const p = click(A);
+    await push({ engine: "starting", gone: true });
+    await push(status(null), 1500);
+    expect(await p).toBe("NotSupportedError");
+    await push(status(null), 20_000);
+    expect(plays()).toEqual(["101", "101", "101"]);
+  });
+
+  it("does not play again after answers without started:false", async () => {
+    replies.play = [() => ({ ok: true, retried: true })];
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A), 3000);
+    expect(await p).toBe("played");
+    expect(plays()).toEqual(["101"]);
+  });
+
+  it("drops the item that went with the first /play and takes the next one along again", async () => {
+    replies.play = [
+      () => ({ ok: true, started: false, nextQueueItemId: "9102" }),
+      () => ({ ok: true, nextQueueItemId: "9102b" }),
+    ];
+    onStatus(status(null, { quality: "aac", crossfade: { on: true, seconds: 6 }, upNext: [] }));
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(cmds.filter(([n]) => n === "play").map(([, a]) => a.next)).toEqual(["102", "102"]);
+    await push(status(A, { quality: "aac", crossfade: { on: true, seconds: 6 }, upNext: [] }));
+    expect(await p).toBe("played");
+    expect(cmds.some(([n]) => n === "enqueue")).toBe(false);
+  });
+});
