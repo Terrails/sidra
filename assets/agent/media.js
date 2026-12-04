@@ -19,9 +19,9 @@ class AgentMedia extends EventTarget {
       playbackRate: 1, defaultPlaybackRate: 1, error: null, readyState: 0, networkState: 0,
       _src: '', _job: null, _gen: 0, _loaded: false, _lostAt: 0, _paused: true, _ended: false, _seeking: false,
       _pos: 0, _posAt: 0, _dur: NaN, _vol: 1, _volKnown: false, _volBusy: false, _volWant: null,
-      _pending: null, _miss: 0, _stopped: 0, _endTimer: 0, _endHand: false, _seekWant: null, _seekBusy: false, _attrs: new Map(),
+      _pending: null, _lostTimer: 0, _miss: 0, _stopped: 0, _endTimer: 0, _endHand: false, _seekWant: null, _seekBusy: false, _attrs: new Map(),
     });
-    setInterval(() => { if (this._loaded && !this._paused && !this._seeking) this._fire('timeupdate'); }, 250);
+    setInterval(() => { if (this._loaded && !this._paused && !this._seeking && !this._gone()) this._fire('timeupdate'); }, 250);
   }
 
   _fire(type) { queueMicrotask(() => this.dispatchEvent(new Event(type))); }
@@ -78,8 +78,12 @@ class AgentMedia extends EventTarget {
     return d ? { length: 1, start: () => 0, end: () => d } : { length: 0, start: () => 0, end: () => 0 };
   }
 
+  // the service was lost while this item was loaded: nothing plays until it is played again, so
+  // the clock stands at the last position the engine showed
+  _gone() { return this._loaded && lost !== this._lostAt; }
+
   get currentTime() {
-    if (!this._loaded || this._paused || this._seeking) return this._pos;
+    if (!this._loaded || this._paused || this._seeking || this._gone()) return this._pos;
     const t = this._pos + (now() - this._posAt) / 1000;
     return Number.isFinite(this._dur) ? Math.min(t, this._dur) : t;
   }
@@ -309,7 +313,7 @@ class AgentMedia extends EventTarget {
     if (this._paused) return;
     this._paused = true;
     if (this._loaded) {
-      this._pos = Number.isFinite(this._dur) ? Math.min(this._pos + (now() - this._posAt) / 1000, this._dur) : this._pos;
+      this._pos = this.currentTime;
       clearTimeout(this._endTimer);
       this._endTimer = 0;
       send('pause', undefined, undefined, true);
@@ -339,10 +343,27 @@ class AgentMedia extends EventTarget {
     this._fire('ended');
   }
 
+  // the service was lost (start.js): a playing item waits at its last position for the new one
+  // (_onStatus() plays it again), and fails if none is ready within START_WAIT_MS
+  _onLost() {
+    if (!this._loaded) return;
+    clearTimeout(this._lostTimer);
+    if (this._paused) return;
+    this._fire('waiting');
+    const gen = this._gen;
+    this._lostTimer = setTimeout(() => {
+      this._lostTimer = 0;
+      if (gen !== this._gen || !this._gone() || this._paused) return;
+      this._loaded = false;
+      this._fail('The player engine did not come back.');
+    }, START_WAIT_MS);
+  }
+
   // the engine no longer has the track: the item is played again from its position by the next
   // play() (the one in progress is not touched)
-  _unload(why) {
-    this._pos = this.currentTime;                   // before _loaded is false: the getter freezes then
+  // at: the position to play it from (default: where it is now)
+  _unload(why, at) {
+    this._pos = at ?? this.currentTime;             // before _loaded is false: the getter freezes then
     this._loaded = false;
     this._miss = 0;
     clearTimeout(this._endTimer);
@@ -394,12 +415,25 @@ class AgentMedia extends EventTarget {
         if (s.ready) this._unload('paused across a service restart: played again on resume');
         return;
       }
+      // playing when the service was lost: played again from the last position the engine showed
+      // (nothing played while it was gone), or over if that was in the last moments of the track
+      if (lost !== this._lostAt && !this._pending) {
+        const left = (this._dur - this._pos) * 1000;
+        if (Number.isFinite(left) && left <= seamFade(s) + SEAM_SETTLE_MS) { this._finish('service restart at the end of the track'); return; }
+        clearTimeout(this._lostTimer);
+        this._lostAt = lost;
+        this._unload('playing across a service restart: played again from here', this._pos);
+        this.play().catch(() => {});
+        return;
+      }
       // One player is assumed, so the engine leaving our track means it went on by itself
       // (its autoplay at the end) or lost it (agent restart): either way our item is over.
       if (++this._miss >= patience) this._finish('engine moved on');
       return;
     }
     this._miss = 0;
+    this._lostAt = lost;                              // the service shows our track: nothing to recover
+    clearTimeout(this._lostTimer);
 
     if (np.durationMs && Math.abs(np.durationMs / 1000 - this._dur) > 0.5) {
       this._dur = np.durationMs / 1000;

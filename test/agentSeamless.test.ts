@@ -992,7 +992,8 @@ describe("a lost service", () => {
     await push({ engine: "starting", gone: true });
     expect(page.seam.q).toEqual([]);
     for (let i = 0; i < 4; i++) await push(status(null, 0, { upNext: upNext(C, "9102") }));
-    expect(ended).toBe(1);
+    expect(ended).toBe(0);                          // A was playing: played again from where it was
+    expect(names().filter((n) => n === "play")).toHaveLength(2);
     await push(status(null, 0, { upNext: upNext(C, "9102") }));
     expect(names()).not.toContain("dequeue");
     expect(page.seam.stale).toEqual([]);

@@ -223,6 +223,91 @@ describe("retrying a /play after an engine restart", () => {
     expect(await q).toBe("played");
     expect(cmds.some(([n, a]) => n === "seek" && Number(a.ms) >= 40_000)).toBe(true);
   });
+
+  const at = (item: Item, ms: number): Status => ({ songId: item.id, title: item.title, positionMs: ms, durationMs: item.playbackDuration, queueItemId: `9${item.id}` });
+
+  it("plays a playing item again from the engine's last position after a restart", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: at(A, 60_000) }));
+    expect(await p).toBe("played");
+    await vi.advanceTimersByTimeAsync(500);       // past the 400 ms after a command in which statuses are not read
+    await push(status(A, { nowPlaying: at(A, 61_000) }), 250);
+    for (let i = 0; i < 6; i++) await push(status(null, { ready: false }), 250);   // the old one quitting
+    await push({ engine: "starting", gone: true }, 8000);
+    await push(status(null), 10);                  // the new service plays nothing
+    expect(plays()).toEqual(["101", "101"]);
+    for (let i = 0; i < 4; i++) await push(status(null), 250);
+    await push(status(A), 2000);
+    expect(events).not.toContain("ended");
+    expect(events).not.toContain("error");
+    expect(plays()).toEqual(["101", "101"]);
+    const seeks = cmds.filter(([n]) => n === "seek").map(([, a]) => Number(a.ms));
+    expect(seeks).toHaveLength(1);
+    expect(seeks[0]).toBeGreaterThanOrEqual(61_000);
+    expect(seeks[0]).toBeLessThan(63_000);         // not the time the engine was gone
+  });
+
+  it("ends a playing item that was in its last seconds when the service was lost", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: at(A, 198_000) }));
+    expect(await p).toBe("played");
+    await push({ engine: "starting", gone: true }, 5000);
+    await push(status(null), 300);
+    expect(events).toContain("ended");
+    expect(plays()).toEqual(["101"]);
+  });
+
+  it("stops the clock while the service is gone and fails if it does not come back", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: at(A, 60_000) }));
+    expect(await p).toBe("played");
+    await vi.advanceTimersByTimeAsync(500);
+    await push(status(A, { nowPlaying: at(A, 61_000) }), 250);
+    let waiting = 0;
+    page.media.addEventListener("waiting", () => { waiting++; });
+    await push({ engine: "starting", gone: true }, 40_000);
+    expect(waiting).toBe(1);
+    expect(page.media.currentTime).toBeLessThan(62);   // not 40 s on
+    await push({ engine: "failed", gone: true }, 60_000);
+    expect(events).toContain("error");
+    expect(events).not.toContain("ended");
+    expect(plays()).toEqual(["101"]);
+  });
+
+  it("plays a item paused during the outage from where the engine was, not the outage's end", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: at(A, 60_000) }));
+    expect(await p).toBe("played");
+    await vi.advanceTimersByTimeAsync(500);
+    await push(status(A, { nowPlaying: at(A, 61_000) }), 250);
+    await push({ engine: "starting", gone: true }, 40_000);
+    page.media.pause();
+    await push(status(null), 500);
+    const q = page.media.play().then(() => "played", (e: DOMException) => e.name);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A), 2000);
+    expect(await q).toBe("played");
+    const seeks = cmds.filter(([n]) => n === "seek").map(([, a]) => Number(a.ms));
+    expect(seeks.at(-1)).toBeGreaterThanOrEqual(61_000);
+    expect(seeks.at(-1)).toBeLessThan(63_000);
+  });
+
+  it("does not play again when the new service already plays the track", async () => {
+    const p = click(A);
+    await vi.advanceTimersByTimeAsync(10);
+    await push(status(A, { nowPlaying: at(A, 60_000) }));
+    expect(await p).toBe("played");
+    await vi.advanceTimersByTimeAsync(500);
+    await push({ engine: "starting", gone: true }, 3000);
+    await push(status(A, { nowPlaying: at(A, 61_000) }), 250);   // it restored the track
+    for (let i = 0; i < 4; i++) await push(status(null), 250);   // later it moves on by itself
+    expect(plays()).toEqual(["101"]);
+    expect(events).toContain("ended");
+  });
 });
 
 describe("a /play the engine did not start (started:false)", () => {

@@ -41,7 +41,7 @@ bridge.onStatus((s) => {
   if (s && quality.want && s.quality === quality.want) quality.want = null;
   qualityRender();
   if (!s || s.engine !== 'ready') {
-    if (wasReady && s && s.gone === true) { wasReady = false; lost++; seamReset('service lost'); }
+    if (wasReady && s && s.gone === true) { wasReady = false; lost++; seamReset('service lost'); media._onLost(); }
     return;
   }
   wasReady = true;
