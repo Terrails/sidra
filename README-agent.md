@@ -279,8 +279,11 @@ then on, near the end as above.
 When the service is restarted (Sidra's main process finds nothing listening on the port and marks
 the status `gone`), the hook forgets what it had queued in the engine instead of sending
 `/dequeue`: the queue item IDs belonged to the old process. A status that is only late or answered
-with an error (a `/status` held too long) leaves the queue alone. A song that was paused stays paused
-across the restart, and play starts it again from where it was (a fresh `/play` and a seek). A song whose `/play` meets the
+with an error (a `/status` held too long) leaves the queue alone. While the service is gone the
+item waits (`waiting`, the clock stands at the engine's last position) and fails if no service is ready
+within 90 s. A song that was paused stays paused and play starts it again from there; a song that was
+playing is played again from there at once (a fresh `/play` and a seek), or ends if it was within
+its last seconds. A new service that already plays the track just goes on. A song whose `/play` meets the
 service while it is (re)starting (connection refused while Sidra can start it, or 503
 `player not ready`, or 503 `the service is quitting` from the old one; the main process marks the
 answer `retry`), or whose track was lost to a restart
@@ -305,23 +308,12 @@ npm ci
 AM_AGENT_DIR=/path/to/wine-engine-for-apple-music npm run test:agent
 ```
 
-It checks: the hook attaches and the quality button appears; play, pause, seek + resume, next;
-seamless transitions (crossfade and then the engine's autoplay set at start-up; with crossfade on,
-which the mock ignores, and off, the next song takes over at the end without
-`/play` or `/pause`; a skip while the next song is queued; the old pause at the end with a mock
-without the queue API); MusicKit's repeat-all (the last song wraps to the first) and shuffle (three
-songs, two changes in MusicKit's shuffled order) hand over without `/play` or `/pause`; with a mock
-whose `/enqueue` answers an empty `queueItemId` (`MOCK_ENQUEUE_NO_ID=1`) the hand-over and a skip
-still work without `/play` or `/dequeue`; a click while the service restarts (`POST /mock/restart`)
-plays once the service is ready, its `/play` sent a second time; a click whose `/play` the mock
-answers `started:false` (`/mock/lease-skip?n=2`) is sent once more and plays; a `/dequeue` the mock
-loses (`/mock/dequeue-race`) makes Sidra play the song again from its position before the usual move on;
-the "Engine not responding" badge shows and clears; a page reload pauses playback, also a track
-that is still loading; quitting Sidra sends `/stop`, `/autoplay?on=1` and `POST /quit`; without a service to start, the badge
-says "Engine not found" (no path in the page) and the reason is logged; with a stand-in `bin/amd`
-that exits 1, the badge says "Engine failed to start" and its output is in `amd-start.log`; and
-with `AM_WEBUI_AGENT=0` the page runs without the hook and without `window.amAgent` (upstream
-playback). It first runs `scripts/run-with-agent.sh --prepare-only`, and stops waiting for a
+It checks: the hook and quality button; play, pause, seek, next; seamless hand-overs without
+`/play` or `/pause` (crossfade on and off, a skip into the queued song, repeat-all, shuffle, an
+`/enqueue` without `queueItemId` via `MOCK_ENQUEUE_NO_ID=1`) and the pause at the end without the
+queue API; the retries (`/mock/restart`, `/mock/lease-skip?n=2`, `/mock/dequeue-race`); the engine
+badges ("not responding", "not found", "failed to start" with `amd-start.log`); reload pauses;
+quitting sends `/stop`, `/autoplay?on=1`, `/quit`; and `AM_WEBUI_AGENT=0` runs upstream playback. It first runs `scripts/run-with-agent.sh --prepare-only`, and stops waiting for a
 phase as soon as that Sidra has exited. It needs network (music.apple.com and the iTunes
 lookup), `node`, `curl`, `timeout` (coreutils) and a Wayland or X11 session (the windows stay
 hidden; Electron's headless ozone platform does not lay out the player bar). `SMOKE_PORT`, `SMOKE_CDP_PORT`, `SMOKE_SONGS`, `SMOKE_SONG3` (a third song of
