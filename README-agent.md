@@ -95,6 +95,9 @@ music.apple.com, exactly as in upstream Sidra. Everything else in this repositor
 - Smaller changes: the Apple Music upsell banner is hidden (`assets/agent/style.css`);
   Sidra's wedge detector (which skips a track whose position stalls for 5 s) is off, because the
   engine's 1-3 s track loads would look like a wedge, and the hook handles stalls itself;
+  Sidra's idle release (which stops playback after 5 minutes paused, to free the page's stream
+  for other devices) is off, because the page holds no stream for a song the engine plays and
+  the stop would end the engine's track;
   `AM_WEBUI_DESKTOP_ID` overrides Sidra's desktop ID; `AM_WEBUI_HIDDEN=1` keeps every window
   hidden (for tests).
 
@@ -339,14 +342,14 @@ with a stand-in that has the agent off.
 ## Without the agent
 
 By default this branch plays catalogue songs through the engine: the hook is injected into every
-music.apple.com page and Sidra's wedge detector is off. When no service can be found, the badge
-says "Engine not found" and catalogue songs do not play (music videos and radio still play in
-the page).
+music.apple.com page and Sidra's wedge detector and idle release are off. When no service can
+be found, the badge says "Engine not found" and catalogue songs do not play (music videos and
+radio still play in the page).
 
 `AM_WEBUI_AGENT=0` switches all of that off: no hook, no agent styles, no `window.amAgent`
-bridge and no agent IPC handlers, the wedge detector on and no service started, so Sidra plays in
-the page as upstream Sidra does. Upstream code paths
-that do not touch playback (themes, scrobbling, Discord, notifications, controller navigation)
+bridge and no agent IPC handlers, the wedge detector and idle release on and no service
+started, so Sidra plays in the page as upstream Sidra does. Upstream code paths that do not
+touch playback (themes, scrobbling, Discord, notifications, controller navigation)
 are unchanged in either case.
 
 ## Limitations

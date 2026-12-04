@@ -73,6 +73,10 @@ import { init as initDock } from "./integrations/macos-dock";
 import { init as initWindowsTaskbar } from "./integrations/windows-taskbar";
 import { cleanArtworkCache } from "./artwork";
 import {
+  init as initIdleRelease,
+  reset as resetIdleRelease,
+} from "./idleRelease";
+import {
   init as initWedgeDetector,
   reset as resetWedgeDetector,
 } from "./wedgeDetector";
@@ -598,6 +602,7 @@ function setupWindowZoomAndNav(win: BrowserWindow): void {
     "nav:forward": () => win.webContents.navigationHistory.goForward(),
     "nav:reload": () => {
       resetWedgeDetector();
+      resetIdleRelease();
       win.webContents.reload();
     },
   });
@@ -852,6 +857,16 @@ function setupContentHandlers(
               // loads would look like a wedge; assets/agent/media.js handles its stalls.
               if (AGENT_ENABLED) return;
               initWedgeDetector({ player, getMainWindow: () => win });
+            },
+          ],
+          [
+            "idleRelease",
+            () => {
+              // Stops MusicKit after 5 min paused to drop the page's stream lease. The
+              // wrapper service plays catalogue songs, so the page holds no lease for
+              // them, and the stop would end the service's track.
+              if (AGENT_ENABLED) return;
+              initIdleRelease({ player, getMainWindow: () => win });
             },
           ],
           [
