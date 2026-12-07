@@ -14,6 +14,8 @@
 #                         without it an `amd` command on PATH is used
 #   AM_PREFIX, AM_PORT, AM_STOREFRONT   passed on to the service (defaults: the agent's own
 #                         prefix, 7654, us)
+#   AM_AUDIO_RATE         passed on to the service: its output sample rate, e.g. 192000
+#                         (default: Wine's mix format, usually 48 kHz)
 #   AM_WEBUI_PROFILE      Electron profile (default ${XDG_CONFIG_HOME:-~/.config}/sidra-wine-engine)
 #   AM_WEBUI_DESKTOP_ID   desktop entry and Wayland app_id (default sidra-wine-engine)
 #   AM_WEBUI_AGENT=0, AM_WEBUI_UNRESTRICT=1, AM_WEBUI_DEBUG=1, AM_WEBUI_HIDDEN=1,
@@ -56,7 +58,7 @@ fi
 # taskbar takes the icon from the .desktop file of that name (without one: a generic icon).
 # A menu start does not have this shell's environment, so Exec keeps the settings of this run:
 # AM_AGENT_DIR (when unset: the checkout of the `amd` on PATH, if it is the agent's), AM_PREFIX,
-# AM_PORT, AM_STOREFRONT and every AM_WEBUI_* that is set (not AM_WEBUI_HIDDEN, and
+# AM_PORT, AM_STOREFRONT, AM_AUDIO_RATE and every AM_WEBUI_* that is set (not AM_WEBUI_HIDDEN, and
 # AM_WEBUI_DESKTOP_ID only when it is not the default). Rewritten when the checkout moves or
 # those settings change. To remove it, delete
 # ${XDG_DATA_HOME:-~/.local/share}/applications/<ID>.desktop and
@@ -81,7 +83,7 @@ if [ -n "$AM_AGENT_DIR" ]; then
 elif amd="$(command -v amd)" && amd="$(readlink -f "$amd")" && [ -f "$(dirname "$amd")/amd-env.sh" ]; then
     entry_env AM_AGENT_DIR "$(dirname "$(dirname "$amd")")"
 fi
-for name in AM_PREFIX AM_PORT AM_STOREFRONT $(env | sed -n 's/^\(AM_WEBUI_[A-Z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u); do
+for name in AM_PREFIX AM_PORT AM_STOREFRONT AM_AUDIO_RATE $(env | sed -n 's/^\(AM_WEBUI_[A-Z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u); do
     eval "value=\${$name-}"
     [ -n "$value" ] || continue
     case $name in

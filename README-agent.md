@@ -139,7 +139,7 @@ scripts/run-with-agent.sh     # or: npm run start:agent
   Sidra from it runs this script again, without the environment of your shell, so the entry
   keeps the settings of the run that wrote it: `AM_AGENT_DIR` (when it is unset, the checkout of
   the agent's `amd` found on `PATH`, because the menu's `PATH` often lacks `~/.local/bin`),
-  `AM_PREFIX`, `AM_PORT`, `AM_STOREFRONT` and every `AM_WEBUI_*` that is set (except
+  `AM_PREFIX`, `AM_PORT`, `AM_STOREFRONT`, `AM_AUDIO_RATE` and every `AM_WEBUI_*` that is set (except
   `AM_WEBUI_HIDDEN`). It is rewritten when the checkout moves or one of these changes, so the last
   run from a terminal decides what the menu entry uses. To remove it, delete that `.desktop`
   file and the `sidra-wine-engine.png` icons;
@@ -204,6 +204,11 @@ Settings of the agent that Sidra reads (see the agent's configuration documentat
 | `AM_PREFIX` | `${XDG_DATA_HOME:-~/.local/share}/wine-engine-for-apple-music/prefix` | where Sidra reads the API token (`drive_c/users/*/AppData/Local/AppleMusicWrapper/token`); passed on to `bin/amd` |
 | `AM_PORT` | `7654` | the service's port on `127.0.0.1` (1 to 65535; anything else is logged and the default used); passed to `bin/amd` as its argument |
 | `AM_STOREFRONT` | `us` | two-letter country code (any case) for album links when neither the song link nor the page's MusicKit names one (in practice the page's storefront is used); an invalid value is logged and `us` used. `bin/amd` gets the variable unchanged |
+
+`bin/amd` inherits Sidra's environment, so the agent's other settings apply as well. For example,
+`AM_AUDIO_RATE=192000` makes the engine output at 192 kHz, so Hi-Res Lossless reaches the DAC above
+48 kHz (opt-in; see the agent's configuration documentation). `run-with-agent.sh` keeps it in
+the desktop entry.
 
 `WINEPREFIX` is not used.
 
