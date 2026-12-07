@@ -206,8 +206,9 @@ Settings of the agent that Sidra reads (see the agent's configuration documentat
 | `AM_STOREFRONT` | `us` | two-letter country code (any case) for album links when neither the song link nor the page's MusicKit names one (in practice the page's storefront is used); an invalid value is logged and `us` used. `bin/amd` gets the variable unchanged |
 
 `bin/amd` inherits Sidra's environment, so the agent's other settings apply as well. For example,
-`AM_AUDIO_RATE=192000` makes the engine output at 192 kHz, so Hi-Res Lossless reaches the DAC above
-48 kHz (opt-in; see the agent's configuration documentation). `run-with-agent.sh` keeps it in
+`AM_AUDIO_RATE=track` makes the engine open each track at its own sample rate (or a number such as
+`192000` fixes one rate), so Hi-Res Lossless reaches the DAC above 48 kHz (opt-in; see the agent's
+configuration documentation). `run-with-agent.sh` keeps it in
 the desktop entry.
 
 `WINEPREFIX` is not used.
