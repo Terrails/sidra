@@ -51,11 +51,16 @@ async function shuffleLibrary() {
     if (songs.total != null && songs.length < songs.total) log('library shuffle: only', songs.length, 'of', songs.total, 'songs arrived');
     if (inst.shuffleMode !== 1) {                      // MusicKit.PlayerShuffleMode.songs
       // the write reshuffles the queue that is there on the main thread (seconds for a long
-      // one, see fastPlaylistQueue.js): empty it first, the new one replaces it anyway
-      if (inst.queue && inst.queue.length > 1 && typeof inst.clearQueue === 'function') await inst.clearQueue();
+      // one, see fastPlaylistQueue.js): empty it first, the new one replaces it anyway. A
+      // station's queue cannot be cleared (mk-007 UNSUPPORTED_ERROR) and is short anyway.
+      if (inst.queue && inst.queue.length > 1 && typeof inst.clearQueue === 'function') {
+        try { await inst.clearQueue(); } catch (e) { log('library shuffle: queue not cleared:', String(e)); }
+      }
       inst.shuffleMode = 1;
     }
     await inst.setQueue({ items: songs, startPlaying: false });
+    // a station ignores the write above; the new queue is a normal one, so set it there
+    if (inst.shuffleMode !== 1) inst.shuffleMode = 1;
     await inst.play();
     log('library shuffle:', songs.length, 'songs, loaded in', loadMs, 'ms, playing after', Date.now() - t0, 'ms');
   } catch (e) {
