@@ -17,7 +17,7 @@ class AgentMedia extends EventTarget {
     Object.assign(this, {
       id: '', title: '', autoplay: false, controls: false, muted: false, loop: false, preload: 'metadata',
       playbackRate: 1, defaultPlaybackRate: 1, error: null, readyState: 0, networkState: 0,
-      _src: '', _job: null, _gen: 0, _loaded: false, _lostAt: 0, _paused: true, _ended: false, _seeking: false,
+      _src: '', _job: null, _gen: 0, _loaded: false, _lostAt: 0, _paused: true, _ended: false, _seeking: false, _resuming: false,
       _pos: 0, _posAt: 0, _dur: NaN, _vol: 1, _volKnown: false, _volBusy: false, _volWant: null,
       _pending: null, _lostTimer: 0, _miss: 0, _stopped: 0, _endTimer: 0, _endHand: false, _seekWant: null, _seekBusy: false, _attrs: new Map(),
     });
@@ -83,7 +83,7 @@ class AgentMedia extends EventTarget {
   _gone() { return this._loaded && lost !== this._lostAt; }
 
   get currentTime() {
-    if (!this._loaded || this._paused || this._seeking || this._gone()) return this._pos;
+    if (!this._loaded || this._paused || this._seeking || this._resuming || this._gone()) return this._pos;   // the clock stands while a resume is asked (a recovery takes seconds)
     const t = this._pos + (now() - this._posAt) / 1000;
     return Number.isFinite(this._dur) ? Math.min(t, this._dur) : t;
   }
@@ -163,8 +163,10 @@ class AgentMedia extends EventTarget {
       this._paused = false;
       this._ended = false;
       this._posAt = now();
+      this._resuming = true;
       this._fire('play');
       return send('resume', undefined, undefined, true).then((r) => {
+        this._resuming = false;
         if (gen !== this._gen) throw aborted();
         if (!r.ok) { this._paused = true; this._fire('pause'); throw aborted(); }
         this._posAt = now();
